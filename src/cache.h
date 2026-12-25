@@ -70,4 +70,5 @@ enum {
     CACHE_KEY_GL_PROG   = UINT64_C(0x4274c309f4f0477b), // GL_ARB_get_program_binary
     CACHE_KEY_D3D_DXBC  = UINT64_C(0x61c625150cd187d4), // DXBC bytecode
     CACHE_KEY_METAL_MSL = UINT64_C(0x6d6574616c4d5332), // MSL + threadgroup dims
+    CACHE_KEY_METAL_PIPE = UINT64_C(0x3f60d4b6f2d8a791), // Metal pipeline state
 };

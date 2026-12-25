@@ -74,10 +74,26 @@ static void mtl_failed_release(struct mtl_failed_flag *f)
 
 void mtl_mark_failed(struct pl_gpu_metal *p)
 {
+    bool newly_failed = !p->failed && !p->is_failed;
     p->failed = true;
     p->is_failed = true;
     if (p->cb_failed)
         atomic_store_explicit(&p->cb_failed->failed, 1, memory_order_release);
+    // Compiled objects may be tied to the failed device state. Drop them so a
+    // later pass creation recompiles instead of reusing stale pipeline state.
+    if (newly_failed)
+        mtl_pass_cache_on_failure_priv(p);
+}
+
+void mtl_check_failed(struct pl_gpu_metal *p)
+{
+    if (p->failed || p->is_failed)
+        return;
+    if (p->cb_failed &&
+        atomic_load_explicit(&p->cb_failed->failed, memory_order_acquire))
+    {
+        mtl_mark_failed(p);
+    }
 }
 
 // ---- per-command-buffer completion state ---------------------------------
@@ -512,6 +528,7 @@ static void mtl_report_cb_error(struct pl_gpu_metal *p, uint64_t gen,
 bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
 {
     bool had_error = mtl_process_cb_errors(p);
+    mtl_check_failed(p);
     if (metal_is_failed(p))
         return false;
     if (!p->pending_cb)
@@ -700,7 +717,9 @@ enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
 
 bool metal_wait_gen(struct pl_gpu_metal *p, uint64_t gen, uint64_t timeout)
 {
+    mtl_check_failed(p);
     enum mtl_wait_result r = metal_wait_gen_ex(p, gen, timeout);
+    mtl_check_failed(p);
     if (r == MTL_WAIT_FAILED && timeout != 0)
         pl_err(p->log, "Metal command buffer failed, abandoning wait "
                "(generation %llu)", (unsigned long long) gen);
@@ -1092,6 +1111,7 @@ void mtl_gpu_destroy(pl_gpu gpu)
         }
     }
 
+    mtl_pass_cache_destroy(gpu);
     pl_spirv_destroy(&p->spirv);
     mtl_stream_buf_destroy(&p->vbuf);
     mtl_stream_buf_destroy(&p->ibuf);
@@ -1148,6 +1168,7 @@ bool mtl_gpu_is_failed(pl_gpu gpu)
     // Recoverable command-buffer errors are reconciled into a fresh command
     // buffer; only unrecoverable/device failures report a failed GPU.
     mtl_process_cb_errors(p);
+    mtl_check_failed(p);
     return metal_is_failed(p);
 }
 
@@ -1155,6 +1176,7 @@ void mtl_gpu_finish(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
     mtl_process_cb_errors(p);
+    mtl_check_failed(p);
     if (p->pending_cb && p->pending_work)
         metal_advance_cmd_buffer(p, true);
     if (!metal_is_failed(p))
@@ -1183,6 +1205,7 @@ static void mtl_wait_pending_timers(struct pl_gpu_metal *p)
 void mtl_gpu_flush(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_check_failed(p);
     mtl_drain_callbacks(gpu);
     if (p->pending_cb && p->pending_work)
         metal_advance_cmd_buffer(p, false);

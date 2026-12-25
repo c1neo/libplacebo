@@ -13,9 +13,13 @@
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurfaceRef.h>
 
+#include <dirent.h>
+#include <limits.h>
 #include <pthread.h>
-#include <stdlib.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "gpu_tests.h"
@@ -4164,6 +4168,1022 @@ static void metal_error_recovery_tests(pl_log log)
     printf("metal: unrecoverable device failure stays failed ok\n");
 }
 
+static pl_pass metal_cache_raster_pass_ex(pl_gpu gpu, const char *target_name,
+                                         const char *frag,
+                                         const struct pl_blend_params *blend,
+                                         bool load_target,
+                                         enum pl_prim_type prim,
+                                         size_t vertex_stride,
+                                         size_t attr_offset)
+{
+    static const char *vert =
+        "#version 450\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    struct pl_vertex_attrib attr = {
+        .name = "pos",
+        .fmt = pl_find_named_fmt(gpu, "rg32f"),
+        .offset = attr_offset,
+        .location = 0,
+    };
+    return pl_pass_create(gpu, pl_pass_params(
+        .type = PL_PASS_RASTER,
+        .glsl_shader = frag,
+        .vertex_shader = vert,
+        .vertex_type = prim,
+        .vertex_attribs = &attr,
+        .num_vertex_attribs = 1,
+        .vertex_stride = vertex_stride,
+        .target_format = pl_find_named_fmt(gpu, target_name),
+        .blend_params = blend,
+        .load_target = load_target,
+    ));
+}
+
+static pl_pass metal_cache_raster_pass(pl_gpu gpu, const char *target_name,
+                                       const char *frag)
+{
+    return metal_cache_raster_pass_ex(gpu, target_name, frag, NULL, false,
+                                      PL_PRIM_TRIANGLE_LIST,
+                                      2 * sizeof(float), 0);
+}
+
+static const char *metal_cache_compute_shader =
+    "#version 450\n"
+    "layout(local_size_x = 2, local_size_y = 1, local_size_z = 1) in;\n"
+    "layout(set = 0, binding = 0) buffer Buf { vec4 v; };\n"
+    "layout(push_constant) uniform PC { vec4 k; } pc;\n"
+    "void main() { v = pc.k; }\n";
+
+static pl_pass metal_cache_compute_pass_ex(pl_gpu gpu, const char *desc_name,
+                                           size_t push_size,
+                                           enum pl_desc_access access)
+{
+    struct pl_desc desc = {
+        .name = desc_name,
+        .type = PL_DESC_BUF_STORAGE,
+        .binding = 0,
+        .access = access,
+    };
+    return pl_pass_create(gpu, pl_pass_params(
+        .type = PL_PASS_COMPUTE,
+        .glsl_shader = metal_cache_compute_shader,
+        .push_constants_size = push_size,
+        .descriptors = &desc,
+        .num_descriptors = 1,
+    ));
+}
+
+static pl_pass metal_cache_compute_pass(pl_gpu gpu, const char *desc_name)
+{
+    return metal_cache_compute_pass_ex(gpu, desc_name, 16,
+                                       PL_DESC_ACCESS_READWRITE);
+}
+
+static void metal_cache_render_check(pl_gpu gpu, pl_pass pass,
+                                     float r, float g, float b)
+{
+    enum { W = 4, H = 4 };
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    pl_tex target = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = rgba8,
+        .renderable = true, .host_readable = true));
+    REQUIRE(target);
+
+    static const float verts[6] = { -1, -1, 3, -1, -1, 3 };
+    pl_pass_run(gpu, pl_pass_run_params(
+        .pass = pass,
+        .target = target,
+        .vertex_count = 3,
+        .vertex_data = verts,
+        .viewport = {0, 0, W, H},
+        .scissors = {0, 0, W, H},
+    ));
+
+    uint8_t px[W * H * 4];
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = target, .ptr = px)));
+    int er = (int) (r * 255.0f + 0.5f);
+    int eg = (int) (g * 255.0f + 0.5f);
+    int eb = (int) (b * 255.0f + 0.5f);
+    for (int i = 0; i < W * H; i++) {
+        const uint8_t *p = &px[i * 4];
+        REQUIRE(abs((int) p[0] - er) <= 2);
+        REQUIRE(abs((int) p[1] - eg) <= 2);
+        REQUIRE(abs((int) p[2] - eb) <= 2);
+        REQUIRE(p[3] == 255);
+    }
+    pl_gpu_finish(gpu);
+    pl_tex_destroy(gpu, &target);
+}
+
+#define METAL_TEST_MAX_DIRS 64
+static char metal_test_dirs[METAL_TEST_MAX_DIRS][PATH_MAX];
+static int metal_test_num_dirs;
+static bool metal_test_atexit_set;
+
+static void metal_cache_remove_dir(const char *dir);
+
+static void metal_cache_remove_dir(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+                continue;
+            char path[PATH_MAX];
+            int n = snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+            if (n > 0 && (size_t) n < sizeof(path))
+                unlink(path);
+        }
+        closedir(d);
+    }
+    rmdir(dir);
+}
+
+static void metal_test_cleanup_dirs(void)
+{
+    for (int i = 0; i < metal_test_num_dirs; i++)
+        metal_cache_remove_dir(metal_test_dirs[i]);
+    metal_test_num_dirs = 0;
+}
+
+static bool metal_test_register_dir(const char *dir)
+{
+    if (metal_test_num_dirs >= METAL_TEST_MAX_DIRS ||
+        strlen(dir) >= PATH_MAX)
+        return false;
+    strcpy(metal_test_dirs[metal_test_num_dirs++], dir);
+    if (!metal_test_atexit_set) {
+        atexit(metal_test_cleanup_dirs);
+        metal_test_atexit_set = true;
+    }
+    return true;
+}
+
+static bool metal_cache_temp_dir(char *buf, size_t size, const char *tag)
+{
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0])
+        tmp = "/tmp";
+    size_t tlen = strlen(tmp);
+    bool slash = tlen && tmp[tlen - 1] == '/';
+    int n = snprintf(buf, size, "%s%s%s%s-XXXXXX", tmp,
+                     slash ? "" : "/", "libplacebo-metal-", tag);
+    if (n < 0 || (size_t) n >= size)
+        return false;
+    if (!mkdtemp(buf))
+        return false;
+    if (!metal_test_register_dir(buf)) {
+        metal_cache_remove_dir(buf);
+        return false;
+    }
+    return true;
+}
+
+static bool metal_cache_copy_file(const char *src, const char *dst)
+{
+    FILE *in = fopen(src, "rb");
+    if (!in)
+        return false;
+    FILE *out = fopen(dst, "wb");
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+    char buf[16384];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            ok = false;
+            break;
+        }
+    }
+    if (ferror(in))
+        ok = false;
+    fclose(in);
+    if (fclose(out) != 0)
+        ok = false;
+    if (chmod(dst, 0600) != 0)
+        ok = false;
+    return ok;
+}
+
+static bool metal_cache_files_equal(const char *a, const char *b)
+{
+    FILE *fa = fopen(a, "rb");
+    FILE *fb = fopen(b, "rb");
+    if (!fa || !fb) {
+        if (fa)
+            fclose(fa);
+        if (fb)
+            fclose(fb);
+        return false;
+    }
+    char ba[4096], bb[4096];
+    bool ok = true;
+    for (;;) {
+        size_t na = fread(ba, 1, sizeof(ba), fa);
+        size_t nb = fread(bb, 1, sizeof(bb), fb);
+        if (na != nb || memcmp(ba, bb, na) != 0) {
+            ok = false;
+            break;
+        }
+        if (na == 0)
+            break;
+    }
+    if (ferror(fa) || ferror(fb))
+        ok = false;
+    fclose(fa);
+    fclose(fb);
+    return ok;
+}
+
+static int metal_cache_count_dir_entries(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return -1;
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") && strcmp(de->d_name, ".."))
+            count++;
+    }
+    closedir(d);
+    return count;
+}
+
+static int metal_cache_count_archives(const char *dir)
+{
+    static const char prefix[] = "libplacebo-metal-";
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t n = strlen(de->d_name);
+        if (n > strlen(prefix) + strlen(".metallib") &&
+            !strncmp(de->d_name, prefix, strlen(prefix)) &&
+            !strcmp(de->d_name + n - strlen(".metallib"), ".metallib"))
+            count++;
+    }
+    closedir(d);
+    return count;
+}
+
+static pl_metal metal_cache_create_gpu(pl_log log, const char *archive_dir,
+                                       pl_cache *out_cache)
+{
+    pl_metal metal = pl_metal_create(log, NULL);
+    REQUIRE(metal);
+    pl_cache cache = pl_cache_create(pl_cache_params( .log = metal->gpu->log ));
+    REQUIRE(cache);
+    pl_gpu_set_cache(metal->gpu, cache);
+    mtl_pass_cache_set_archive_dir(metal->gpu, archive_dir);
+    *out_cache = cache;
+    return metal;
+}
+
+static void metal_shader_cache_tests(pl_log log)
+{
+    static const char *frag_a =
+        "#version 450\n"
+        "layout(location = 0) out vec4 color;\n"
+        "void main() { color = vec4(0.25, 0.5, 0.75, 1.0); }\n";
+    static const char *frag_b =
+        "#version 450\n"
+        "layout(location = 0) out vec4 color;\n"
+        "void main() { color = vec4(0.5, 0.25, 0.75, 1.0); }\n";
+    static const char *frag_c =
+        "#version 450\n"
+        "layout(location = 0) out vec4 color;\n"
+        "void main() { color = vec4(0.1, 0.2, 0.3, 1.0); }\n";
+
+    pl_cache cache;
+    pl_metal metal = metal_cache_create_gpu(log, NULL, &cache);
+    pl_gpu gpu = metal->gpu;
+    struct pl_gpu_metal *mp = PL_PRIV(gpu);
+    struct mtl_shader_cache_stats s;
+
+    pl_pass a1 = metal_cache_raster_pass(gpu, "rgba8", frag_a);
+    REQUIRE(a1);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 1, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 2, PRIu64);
+    REQUIRE_CMP(s.stage_entries, ==, 2, PRIu64);
+    REQUIRE_CMP(s.pipeline_entries, ==, 1, PRIu64);
+    REQUIRE_CMP(s.pipeline_misses, ==, 1, PRIu64);
+    REQUIRE_CMP(s.pipeline_hits, ==, 0, PRIu64);
+    REQUIRE(!s.archive_active);
+
+    void *stage_lib = NULL, *stage_fn = NULL;
+    REQUIRE(mtl_pass_cache_test_peek_stage(gpu, &stage_lib, &stage_fn));
+    REQUIRE(stage_lib && stage_fn);
+    NSObject *lib_obj = (__bridge NSObject *) stage_lib;
+    NSObject *fn_obj = (__bridge NSObject *) stage_fn;
+    [lib_obj retain]; // test sentinels
+    [fn_obj retain];
+    NSUInteger lib_rc_before = [lib_obj retainCount];
+    NSUInteger fn_rc_before = [fn_obj retainCount];
+
+    NSObject *pso1 = (__bridge NSObject *)
+        ((struct pl_pass_metal *) PL_PRIV(a1))->render_pso;
+    [pso1 retain]; // test sentinel
+    NSUInteger rc_base = [pso1 retainCount]; // cache + pass + sentinel
+
+    pl_pass a2 = metal_cache_raster_pass(gpu, "rgba8", frag_a);
+    REQUIRE(a2);
+    NSObject *pso2 = (__bridge NSObject *)
+        ((struct pl_pass_metal *) PL_PRIV(a2))->render_pso;
+    REQUIRE(pso1 == pso2);
+    REQUIRE([pso1 retainCount] == rc_base + 1);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.pipeline_hits, ==, 1, PRIu64);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 1, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 2, PRIu64);
+    REQUIRE_CMP(s.stage_lookups, ==, 2, PRIu64);
+
+    pl_pass_destroy(gpu, &a2);
+    REQUIRE([pso1 retainCount] == rc_base);
+    pl_pass_destroy(gpu, &a1);
+    REQUIRE([pso1 retainCount] == rc_base - 1); // sentinel + cache
+
+    // Runtime-only pass properties must not create false PSO cache misses.
+    for (int i = 0; i < 4; i++) {
+        pl_pass a = metal_cache_raster_pass_ex(gpu, "rgba8", frag_a, NULL,
+                                               true, PL_PRIM_TRIANGLE_STRIP,
+                                               2 * sizeof(float), 0);
+        REQUIRE(a);
+        REQUIRE((__bridge NSObject *)
+            ((struct pl_pass_metal *) PL_PRIV(a))->render_pso == pso1);
+        pl_pass_destroy(gpu, &a);
+    }
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.pipeline_hits, ==, 5, PRIu64);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 1, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 2, PRIu64);
+
+    // Different target format misses the pipeline cache but reuses stages.
+    pl_pass b = metal_cache_raster_pass(gpu, "rgba16hf", frag_a);
+    REQUIRE(b);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 2, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 2, PRIu64);
+    REQUIRE_CMP(s.stage_hits, ==, 2, PRIu64);
+    pl_pass_destroy(gpu, &b);
+
+    // Shader source, blend state, and vertex layout are pipeline key inputs.
+    pl_pass c = metal_cache_raster_pass(gpu, "rgba8", frag_b);
+    REQUIRE(c);
+    pl_pass_destroy(gpu, &c);
+    pl_pass blend = metal_cache_raster_pass_ex(gpu, "rgba8", frag_a,
+        &pl_alpha_overlay, true, PL_PRIM_TRIANGLE_LIST,
+        2 * sizeof(float), 0);
+    REQUIRE(blend);
+    pl_pass_destroy(gpu, &blend);
+    pl_pass stride = metal_cache_raster_pass_ex(gpu, "rgba8", frag_a, NULL,
+        false, PL_PRIM_TRIANGLE_LIST, 4 * sizeof(float), 0);
+    REQUIRE(stride);
+    pl_pass_destroy(gpu, &stride);
+    pl_pass offset = metal_cache_raster_pass_ex(gpu, "rgba8", frag_a, NULL,
+        false, PL_PRIM_TRIANGLE_LIST, 4 * sizeof(float), 4);
+    REQUIRE(offset);
+    pl_pass_destroy(gpu, &offset);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 6, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 3, PRIu64);
+
+    // Compute pass caches pipeline and threadgroup size.
+    pl_pass d1 = metal_cache_compute_pass(gpu, "buf");
+    REQUIRE(d1);
+    struct pl_pass_metal *dm = PL_PRIV(d1);
+    REQUIRE(dm->compute_threads[0] == 2);
+    REQUIRE(dm->compute_threads[1] == 1);
+    REQUIRE(dm->compute_threads[2] == 1);
+    pl_pass_destroy(gpu, &d1);
+    pl_pass d2 = metal_cache_compute_pass(gpu, "buf");
+    REQUIRE(d2);
+    dm = PL_PRIV(d2);
+    REQUIRE(dm->compute_threads[0] == 2);
+    pl_pass_destroy(gpu, &d2);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 7, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 4, PRIu64);
+
+    // Descriptor metadata and push-constant size are part of the stage key.
+    pl_pass d3 = metal_cache_compute_pass(gpu, "other_buf");
+    REQUIRE(d3);
+    pl_pass_destroy(gpu, &d3);
+    pl_pass d4 = metal_cache_compute_pass_ex(gpu, "buf", 32,
+                                             PL_DESC_ACCESS_READWRITE);
+    REQUIRE(d4);
+    pl_pass_destroy(gpu, &d4);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 9, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 6, PRIu64);
+
+    // Bumping the cache key version must force a full recompile.
+    mtl_pass_cache_set_key_version(gpu, 3);
+    pl_pass v = metal_cache_raster_pass(gpu, "rgba8", frag_a);
+    REQUIRE(v);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.key_version, ==, 3, PRIu64);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 10, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 8, PRIu64);
+    pl_pass_destroy(gpu, &v);
+
+    // Explicit invalidation drops all entries and releases cached references.
+    mtl_pass_cache_invalidate(gpu);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.stage_entries, ==, 0, PRIu64);
+    REQUIRE_CMP(s.pipeline_entries, ==, 0, PRIu64);
+    REQUIRE_CMP(s.invalidations, ==, 1, PRIu64);
+    REQUIRE([pso1 retainCount] == 1);
+    [pso1 release];
+    REQUIRE([lib_obj retainCount] >= 1 &&
+            [lib_obj retainCount] < lib_rc_before);
+    REQUIRE([fn_obj retainCount] >= 1 &&
+            [fn_obj retainCount] < fn_rc_before);
+    [lib_obj release];
+    [fn_obj release];
+    pl_pass inv = metal_cache_raster_pass(gpu, "rgba8", frag_a);
+    REQUIRE(inv);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 11, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 10, PRIu64);
+    REQUIRE_CMP(s.stage_entries, ==, 2, PRIu64);
+    pl_pass_destroy(gpu, &inv);
+
+    // Async failure flag observed on the render thread must invalidate.
+    atomic_store_explicit(&mp->cb_failed->failed, 1, memory_order_release);
+    REQUIRE(!metal_wait_gen(mp, mp->current_gen + 1, 0));
+    REQUIRE(mp->failed && mp->is_failed);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.stage_entries, ==, 0, PRIu64);
+    REQUIRE_CMP(s.pipeline_entries, ==, 0, PRIu64);
+    REQUIRE_CMP(s.invalidations, ==, 2, PRIu64);
+    pl_pass fail_pass = metal_cache_raster_pass(gpu, "rgba8", frag_a);
+    REQUIRE(fail_pass);
+    mtl_pass_cache_get_stats(gpu, &s);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 12, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 12, PRIu64);
+    pl_pass_destroy(gpu, &fail_pass);
+    pl_metal_destroy(&metal);
+    pl_cache_destroy(&cache);
+
+    // Bounded LRU eviction: shrink capacity to two entries for the test.
+    pl_metal lru_metal = metal_cache_create_gpu(log, NULL, &cache);
+    pl_gpu lru = lru_metal->gpu;
+    mtl_pass_cache_set_capacity_for_test(lru, 2, 2);
+    pl_pass la = metal_cache_raster_pass(lru, "rgba8", frag_a);
+    REQUIRE(la);
+    pl_pass_destroy(lru, &la);
+    pl_pass lb = metal_cache_raster_pass(lru, "rgba8", frag_b);
+    REQUIRE(lb);
+    pl_pass_destroy(lru, &lb);
+    // Touch A so B is the LRU pipeline entry.
+    la = metal_cache_raster_pass(lru, "rgba8", frag_a);
+    REQUIRE(la);
+    pl_pass_destroy(lru, &la);
+    pl_pass lc = metal_cache_raster_pass(lru, "rgba8", frag_c);
+    REQUIRE(lc);
+    pl_pass_destroy(lru, &lc);
+    mtl_pass_cache_get_stats(lru, &s);
+    REQUIRE_CMP(s.pipeline_capacity, ==, 2, PRIu64);
+    REQUIRE_CMP(s.stage_capacity, ==, 2, PRIu64);
+    REQUIRE_CMP(s.pipeline_entries, ==, 2, PRIu64);
+    REQUIRE_CMP(s.stage_entries, ==, 2, PRIu64);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 3, PRIu64);
+    REQUIRE(s.evictions >= 2);
+    // B was evicted; recreating it must compile again.
+    lb = metal_cache_raster_pass(lru, "rgba8", frag_b);
+    REQUIRE(lb);
+    pl_pass_destroy(lru, &lb);
+    mtl_pass_cache_get_stats(lru, &s);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 4, PRIu64);
+    REQUIRE_CMP(s.pipeline_entries, ==, 2, PRIu64);
+    pl_metal_destroy(&lru_metal);
+    pl_cache_destroy(&cache);
+
+    // Entry-point rename failure must abort shader compilation cleanly.
+    pl_metal rename_metal = metal_cache_create_gpu(log, NULL, &cache);
+    mtl_pass_cache_test_fail_next_entry_rename(rename_metal->gpu);
+    pl_pass bad_rename = metal_cache_raster_pass(rename_metal->gpu, "rgba8",
+                                                frag_a);
+    REQUIRE(!bad_rename);
+    mtl_pass_cache_get_stats(rename_metal->gpu, &s);
+    REQUIRE_CMP(s.stage_entries, ==, 0, PRIu64);
+    REQUIRE_CMP(s.pipeline_entries, ==, 0, PRIu64);
+    REQUIRE_CMP(s.library_compiles, ==, 0, PRIu64);
+    REQUIRE_CMP(s.pipeline_compiles, ==, 0, PRIu64);
+    pl_pass good_rename = metal_cache_raster_pass(rename_metal->gpu, "rgba8",
+                                                  frag_a);
+    REQUIRE(good_rename);
+    pl_pass_destroy(rename_metal->gpu, &good_rename);
+    pl_metal_destroy(&rename_metal);
+    pl_cache_destroy(&cache);
+    printf("metal: compiled shader/pipeline cache tests ok\n");
+}
+
+static void metal_archive_cache_tests(pl_log log)
+{
+    static const char *frag_a =
+        "#version 450\n"
+        "layout(location = 0) out vec4 color;\n"
+        "void main() { color = vec4(0.25, 0.5, 0.75, 1.0); }\n";
+    static const char *frag_b =
+        "#version 450\n"
+        "layout(location = 0) out vec4 color;\n"
+        "void main() { color = vec4(0.5, 0.25, 0.75, 1.0); }\n";
+
+    char dir1[PATH_MAX], dir2[PATH_MAX];
+    REQUIRE(metal_cache_temp_dir(dir1, sizeof(dir1), "archive-a"));
+    REQUIRE(metal_cache_temp_dir(dir2, sizeof(dir2), "archive-b"));
+
+    struct mtl_shader_cache_stats s;
+
+    // ---- persistence, invalidation preservation, and concurrent reopen ----
+    pl_cache c1;
+    pl_metal m1 = metal_cache_create_gpu(log, dir1, &c1);
+    pl_pass p1 = metal_cache_raster_pass(m1->gpu, "rgba8", frag_a);
+    REQUIRE(p1);
+    mtl_pass_cache_get_stats(m1->gpu, &s);
+    REQUIRE(s.archive_active);
+    REQUIRE(s.archive_adds >= 1);
+    REQUIRE_CMP(s.archive_loads, ==, 0, PRIu64);
+    REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
+    REQUIRE_CMP(s.archive_saves, ==, 0, PRIu64);
+
+    const char *path1_c = mtl_pass_cache_archive_path(m1->gpu);
+    REQUIRE(path1_c);
+    char *path1 = strdup(path1_c);
+    REQUIRE(strstr(path1, dir1) != NULL);
+    REQUIRE(strstr(path1, "libplacebo-metal-v2-k2-msl") != NULL);
+    REQUIRE(strstr(path1, "-lang") != NULL);
+    REQUIRE(strstr(path1, "-spvc") != NULL);
+    REQUIRE(strstr(path1, "-os") != NULL);
+
+    // Cache hit still renders correctly.
+    pl_pass p1_hit = metal_cache_raster_pass(m1->gpu, "rgba8", frag_a);
+    REQUIRE(p1_hit);
+    metal_cache_render_check(m1->gpu, p1_hit, 0.25f, 0.5f, 0.75f);
+    pl_pass_destroy(m1->gpu, &p1_hit);
+    pl_pass_destroy(m1->gpu, &p1);
+    // Multiple pipelines in one archive must serialize cleanly.
+    pl_pass p1_b = metal_cache_raster_pass(m1->gpu, "rgba8", frag_b);
+    REQUIRE(p1_b);
+    pl_pass_destroy(m1->gpu, &p1_b);
+    pl_pass p1_c = metal_cache_compute_pass(m1->gpu, "buf");
+    REQUIRE(p1_c);
+    pl_pass_destroy(m1->gpu, &p1_c);
+    mtl_pass_cache_get_stats(m1->gpu, &s);
+    REQUIRE(s.archive_adds >= 3);
+
+    // Invalidation clears memory but preserves and serializes dirty archive.
+    mtl_pass_cache_invalidate(m1->gpu);
+    mtl_pass_cache_get_stats(m1->gpu, &s);
+    REQUIRE_CMP(s.stage_entries, ==, 0, PRIu64);
+    REQUIRE_CMP(s.pipeline_entries, ==, 0, PRIu64);
+    REQUIRE_CMP(s.invalidations, ==, 1, PRIu64);
+    REQUIRE_CMP(s.archive_saves, ==, 1, PRIu64);
+    REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
+    REQUIRE(s.archive_active);
+    REQUIRE(access(path1, F_OK) == 0);
+    struct stat st;
+    REQUIRE(stat(path1, &st) == 0);
+    REQUIRE((st.st_mode & 0777) == 0600);
+    REQUIRE(st.st_size > 0);
+    char lockpath[PATH_MAX];
+    int lock_len = snprintf(lockpath, sizeof(lockpath),
+                            "%s/.libplacebo-metal.lock", dir1);
+    REQUIRE(lock_len > 0 && (size_t) lock_len < sizeof(lockpath));
+    REQUIRE(stat(lockpath, &st) == 0);
+    REQUIRE((st.st_mode & 0777) == 0600);
+    pl_metal_destroy(&m1);
+    pl_cache_destroy(&c1);
+
+    // Two GPU instances open the same archive concurrently. Simulate another
+    // writer changing the file; both instances must detect the change and
+    // skip saving instead of overwriting/deleting it.
+    pl_cache c2, c3, c4;
+    pl_metal m2 = metal_cache_create_gpu(log, dir1, &c2);
+    pl_metal m3 = metal_cache_create_gpu(log, dir1, &c3);
+    pl_pass p2 = metal_cache_raster_pass(m2->gpu, "rgba8", frag_b);
+    REQUIRE(p2);
+    mtl_pass_cache_get_stats(m2->gpu, &s);
+    REQUIRE(s.archive_active);
+    REQUIRE_CMP(s.archive_loads, ==, 1, PRIu64);
+    REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
+    REQUIRE(strcmp(mtl_pass_cache_archive_path(m2->gpu), path1) == 0);
+    pl_pass p2_hit = metal_cache_raster_pass(m2->gpu, "rgba8", frag_b);
+    REQUIRE(p2_hit);
+    metal_cache_render_check(m2->gpu, p2_hit, 0.5f, 0.25f, 0.75f);
+    pl_pass_destroy(m2->gpu, &p2_hit);
+    pl_pass_destroy(m2->gpu, &p2);
+    pl_pass p2_c = metal_cache_compute_pass(m2->gpu, "buf");
+    REQUIRE(p2_c);
+    pl_pass_destroy(m2->gpu, &p2_c);
+
+    pl_pass p3 = metal_cache_raster_pass(m3->gpu, "rgba8", frag_a);
+    REQUIRE(p3);
+    mtl_pass_cache_get_stats(m3->gpu, &s);
+    REQUIRE_CMP(s.archive_loads, ==, 1, PRIu64);
+    REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
+    REQUIRE(strcmp(mtl_pass_cache_archive_path(m3->gpu), path1) == 0);
+    pl_pass_destroy(m3->gpu, &p3);
+
+    char backup[PATH_MAX];
+    int backup_len = snprintf(backup, sizeof(backup), "%s/good.backup", dir1);
+    REQUIRE(backup_len > 0 && (size_t) backup_len < sizeof(backup));
+    REQUIRE(metal_cache_copy_file(path1, backup));
+
+    FILE *ext = fopen(path1, "wb");
+    REQUIRE(ext);
+    REQUIRE(fwrite("external update", 1, 15, ext) == 15);
+    fclose(ext);
+
+    mtl_pass_cache_invalidate(m2->gpu);
+    mtl_pass_cache_get_stats(m2->gpu, &s);
+    REQUIRE_CMP(s.archive_saves, ==, 0, PRIu64);
+    REQUIRE_CMP(s.archive_conflicts, ==, 1, PRIu64);
+    REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
+    REQUIRE(stat(path1, &st) == 0 && st.st_size == 15);
+
+    mtl_pass_cache_invalidate(m3->gpu);
+    mtl_pass_cache_get_stats(m3->gpu, &s);
+    REQUIRE_CMP(s.archive_saves, ==, 0, PRIu64);
+    REQUIRE_CMP(s.archive_conflicts, ==, 1, PRIu64);
+    REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
+    REQUIRE(stat(path1, &st) == 0 && st.st_size == 15);
+    // Detach the cache before destroying these GPUs so their dirty archives
+    // are not serialized while the external file is in place.
+    pl_gpu_set_cache(m2->gpu, NULL);
+    pl_cache_destroy(&c2);
+    pl_metal_destroy(&m2);
+    pl_gpu_set_cache(m3->gpu, NULL);
+    pl_cache_destroy(&c3);
+    pl_metal_destroy(&m3);
+
+    REQUIRE(rename(backup, path1) == 0);
+    pl_metal m4 = metal_cache_create_gpu(log, dir1, &c4);
+    pl_pass p4 = metal_cache_raster_pass(m4->gpu, "rgba8", frag_a);
+    REQUIRE(p4);
+    mtl_pass_cache_get_stats(m4->gpu, &s);
+    REQUIRE_CMP(s.archive_loads, ==, 1, PRIu64);
+    REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
+    REQUIRE(strcmp(mtl_pass_cache_archive_path(m4->gpu), path1) == 0);
+    pl_pass_destroy(m4->gpu, &p4);
+    pl_gpu_set_cache(m4->gpu, NULL);
+    pl_cache_destroy(&c4);
+    pl_metal_destroy(&m4);
+
+    // ---- versioned identity, corrupt fallback, and pruning ----
+    pl_cache ca;
+    pl_metal ma = metal_cache_create_gpu(log, dir2, &ca);
+    pl_pass pa = metal_cache_raster_pass(ma->gpu, "rgba8", frag_a);
+    REQUIRE(pa);
+    pl_pass_destroy(ma->gpu, &pa);
+    const char *patha_c = mtl_pass_cache_archive_path(ma->gpu);
+    REQUIRE(patha_c);
+    char *patha = strdup(patha_c);
+    pl_metal_destroy(&ma);
+    pl_cache_destroy(&ca);
+    REQUIRE(access(patha, F_OK) == 0);
+    REQUIRE(stat(patha, &st) == 0);
+    REQUIRE((st.st_mode & 0777) == 0600);
+    off_t size_a = st.st_size;
+
+    pl_cache cb;
+    pl_metal mb = metal_cache_create_gpu(log, dir2, &cb);
+    mtl_pass_cache_set_key_version(mb->gpu, 3);
+    pl_pass pb = metal_cache_raster_pass(mb->gpu, "rgba8", frag_b);
+    REQUIRE(pb);
+    const char *pathb_c = mtl_pass_cache_archive_path(mb->gpu);
+    REQUIRE(pathb_c);
+    char *pathb = strdup(pathb_c);
+    REQUIRE(strcmp(patha, pathb) != 0);
+    pl_pass_destroy(mb->gpu, &pb);
+    pl_metal_destroy(&mb);
+    pl_cache_destroy(&cb);
+    REQUIRE(access(pathb, F_OK) == 0);
+    REQUIRE(stat(pathb, &st) == 0);
+    REQUIRE((st.st_mode & 0777) == 0600);
+
+    // Corrupt the version-2 archive and add old archives to test pruning.
+    FILE *fp = fopen(pathb, "wb");
+    REQUIRE(fp);
+    REQUIRE(fwrite("not a metal archive", 1, 19, fp) == 19);
+    fclose(fp);
+    for (int i = 0; i < 10; i++) {
+        char dummy[PATH_MAX];
+        int dummy_len = snprintf(dummy, sizeof(dummy),
+                                 "%s/libplacebo-metal-old-%02d.metallib",
+                                 dir2, i);
+        REQUIRE(dummy_len > 0 && (size_t) dummy_len < sizeof(dummy));
+        fp = fopen(dummy, "wb");
+        REQUIRE(fp);
+        REQUIRE(fwrite("dummy", 1, 5, fp) == 5);
+        fclose(fp);
+        chmod(dummy, 0600);
+        struct timeval times[2] = { { 1, 0 }, { 1, 0 } };
+        REQUIRE(utimes(dummy, times) == 0);
+    }
+
+    pl_cache cc;
+    pl_metal mc = metal_cache_create_gpu(log, dir2, &cc);
+    mtl_pass_cache_set_key_version(mc->gpu, 3);
+    pl_pass pc = metal_cache_raster_pass(mc->gpu, "rgba8", frag_b);
+    REQUIRE(pc);
+    mtl_pass_cache_get_stats(mc->gpu, &s);
+    REQUIRE(s.archive_active);
+    REQUIRE(s.archive_errors >= 1);
+    REQUIRE_CMP(s.archive_loads, ==, 0, PRIu64);
+    REQUIRE(strcmp(mtl_pass_cache_archive_path(mc->gpu), pathb) == 0);
+    pl_pass_destroy(mc->gpu, &pc);
+
+    mtl_pass_cache_invalidate(mc->gpu);
+    mtl_pass_cache_get_stats(mc->gpu, &s);
+    REQUIRE_CMP(s.archive_saves, ==, 1, PRIu64);
+    REQUIRE(access(pathb, F_OK) == 0);
+    REQUIRE(stat(pathb, &st) == 0);
+    REQUIRE((st.st_mode & 0777) == 0600);
+    REQUIRE(st.st_size > 19);
+    // The good key-version-1 archive was not deleted or altered by the
+    // corrupt fallback, and pruning bounded the archive count.
+    REQUIRE(access(patha, F_OK) == 0);
+    REQUIRE(stat(patha, &st) == 0);
+    REQUIRE(st.st_size == size_a);
+    REQUIRE(metal_cache_count_archives(dir2) <= 8);
+    pl_gpu_set_cache(mc->gpu, NULL);
+    pl_cache_destroy(&cc);
+    pl_metal_destroy(&mc);
+
+    // The surviving key-version-1 archive still loads cleanly.
+    pl_cache cd;
+    pl_metal md = metal_cache_create_gpu(log, dir2, &cd);
+    pl_pass pd = metal_cache_raster_pass(md->gpu, "rgba8", frag_a);
+    REQUIRE(pd);
+    mtl_pass_cache_get_stats(md->gpu, &s);
+    REQUIRE_CMP(s.archive_loads, ==, 1, PRIu64);
+    REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
+    REQUIRE(strcmp(mtl_pass_cache_archive_path(md->gpu), patha) == 0);
+    pl_pass_destroy(md->gpu, &pd);
+    pl_gpu_set_cache(md->gpu, NULL);
+    pl_cache_destroy(&cd);
+    pl_metal_destroy(&md);
+
+    free(path1);
+    free(patha);
+    free(pathb);
+    metal_cache_remove_dir(dir1);
+    metal_cache_remove_dir(dir2);
+    printf("metal: archive persistence/corruption/pruning tests ok\n");
+}
+
+static void metal_archive_safety_tests(pl_log log)
+{
+    static const char *frag_a =
+        "#version 450\n"
+        "layout(location = 0) out vec4 color;\n"
+        "void main() { color = vec4(0.25, 0.5, 0.75, 1.0); }\n";
+    static const char *frag_b =
+        "#version 450\n"
+        "layout(location = 0) out vec4 color;\n"
+        "void main() { color = vec4(0.5, 0.25, 0.75, 1.0); }\n";
+    struct mtl_shader_cache_stats s;
+    char dir[PATH_MAX], backup[PATH_MAX], path_copy[PATH_MAX];
+    struct stat st;
+
+    // ---- tainted archive is never serialized; old good file preserved ----
+    REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "taint"));
+    pl_cache cache;
+    pl_metal metal = metal_cache_create_gpu(log, dir, &cache);
+    pl_pass pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    const char *archive_path = mtl_pass_cache_archive_path(metal->gpu);
+    REQUIRE(archive_path);
+    REQUIRE(strlen(archive_path) < sizeof(path_copy));
+    strcpy(path_copy, archive_path);
+    mtl_pass_cache_invalidate(metal->gpu);
+    mtl_pass_cache_get_stats(metal->gpu, &s);
+    REQUIRE_CMP(s.archive_saves, ==, 1, PRIu64);
+    REQUIRE(access(path_copy, F_OK) == 0);
+    int backup_len = snprintf(backup, sizeof(backup), "%s/good.backup", dir);
+    REQUIRE(backup_len > 0 && (size_t) backup_len < sizeof(backup));
+    REQUIRE(metal_cache_copy_file(path_copy, backup));
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+
+    pl_metal metal2 = metal_cache_create_gpu(log, dir, &cache);
+    pass = metal_cache_raster_pass(metal2->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal2->gpu, &pass);
+    mtl_pass_cache_get_stats(metal2->gpu, &s);
+    REQUIRE_CMP(s.archive_loads, ==, 1, PRIu64);
+    REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
+    uint64_t adds_before = s.archive_adds;
+    mtl_pass_cache_test_fail_next_archive_add(metal2->gpu);
+    pass = metal_cache_raster_pass(metal2->gpu, "rgba8", frag_b);
+    REQUIRE(pass);
+    pl_pass_destroy(metal2->gpu, &pass);
+    mtl_pass_cache_get_stats(metal2->gpu, &s);
+    REQUIRE(s.archive_errors >= 1);
+    REQUIRE(!s.archive_active);
+    REQUIRE(mtl_pass_cache_archive_path(metal2->gpu) == NULL);
+    REQUIRE_CMP(s.archive_adds, ==, adds_before, PRIu64);
+    mtl_pass_cache_invalidate(metal2->gpu);
+    mtl_pass_cache_get_stats(metal2->gpu, &s);
+    REQUIRE_CMP(s.archive_saves, ==, 0, PRIu64);
+    REQUIRE_CMP(s.archive_conflicts, ==, 0, PRIu64);
+    REQUIRE(metal_cache_files_equal(path_copy, backup));
+    // Keep the cache attached through destroy to verify tainted archives are
+    // not serialized on teardown either.
+    pl_metal_destroy(&metal2);
+    REQUIRE(metal_cache_files_equal(path_copy, backup));
+    pl_cache_destroy(&cache);
+    metal_cache_remove_dir(dir);
+
+    // ---- unsafe archive directory mode is rejected ----
+    REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "badmode"));
+    REQUIRE(chmod(dir, 0755) == 0);
+    metal = metal_cache_create_gpu(log, dir, &cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    mtl_pass_cache_get_stats(metal->gpu, &s);
+    REQUIRE(s.archive_errors >= 1);
+    REQUIRE(!s.archive_active);
+    REQUIRE(mtl_pass_cache_archive_path(metal->gpu) == NULL);
+    REQUIRE(metal_cache_count_dir_entries(dir) == 0);
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+    REQUIRE(chmod(dir, 0700) == 0);
+    metal_cache_remove_dir(dir);
+
+    // ---- unsafe PL_METAL_ARCHIVE_DIR environment values are rejected ----
+    REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "envbad"));
+    REQUIRE(chmod(dir, 0770) == 0);
+    REQUIRE(setenv("PL_METAL_ARCHIVE_DIR", dir, 1) == 0);
+    metal = pl_metal_create(log, NULL);
+    REQUIRE(metal);
+    cache = pl_cache_create(pl_cache_params( .log = metal->gpu->log ));
+    REQUIRE(cache);
+    pl_gpu_set_cache(metal->gpu, cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    mtl_pass_cache_get_stats(metal->gpu, &s);
+    REQUIRE(s.archive_errors >= 1);
+    REQUIRE(!s.archive_active);
+    REQUIRE(metal_cache_count_dir_entries(dir) == 0);
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+    REQUIRE(chmod(dir, 0700) == 0);
+    metal_cache_remove_dir(dir);
+
+    char relname[128];
+    snprintf(relname, sizeof(relname), "libplacebo-relative-%d", (int) getpid());
+    REQUIRE(setenv("PL_METAL_ARCHIVE_DIR", relname, 1) == 0);
+    metal = pl_metal_create(log, NULL);
+    REQUIRE(metal);
+    cache = pl_cache_create(pl_cache_params( .log = metal->gpu->log ));
+    REQUIRE(cache);
+    pl_gpu_set_cache(metal->gpu, cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    mtl_pass_cache_get_stats(metal->gpu, &s);
+    REQUIRE(s.archive_errors >= 1);
+    REQUIRE(!s.archive_active);
+    REQUIRE(access(relname, F_OK) != 0);
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+    unsetenv("PL_METAL_ARCHIVE_DIR");
+
+    // ---- symlinked archive directory is rejected ----
+    char parent[PATH_MAX], target[PATH_MAX], link[PATH_MAX];
+    REQUIRE(metal_cache_temp_dir(parent, sizeof(parent), "symparent"));
+    REQUIRE(metal_cache_temp_dir(target, sizeof(target), "symtarget"));
+    int link_len = snprintf(link, sizeof(link), "%s/link", parent);
+    REQUIRE(link_len > 0 && (size_t) link_len < sizeof(link));
+    REQUIRE(symlink(target, link) == 0);
+    metal = metal_cache_create_gpu(log, link, &cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    mtl_pass_cache_get_stats(metal->gpu, &s);
+    REQUIRE(s.archive_errors >= 1);
+    REQUIRE(!s.archive_active);
+    REQUIRE(lstat(link, &st) == 0 && S_ISLNK(st.st_mode));
+    REQUIRE(metal_cache_count_dir_entries(target) == 0);
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+    metal_cache_remove_dir(parent);
+    metal_cache_remove_dir(target);
+
+    // ---- symlinked archive file is rejected and untouched ----
+    REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "symfile"));
+    metal = metal_cache_create_gpu(log, dir, &cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    archive_path = mtl_pass_cache_archive_path(metal->gpu);
+    REQUIRE(archive_path && strlen(archive_path) < sizeof(path_copy));
+    strcpy(path_copy, archive_path);
+    mtl_pass_cache_invalidate(metal->gpu);
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+
+    char real_file[PATH_MAX];
+    int real_len = snprintf(real_file, sizeof(real_file), "%s/real.bin", dir);
+    REQUIRE(real_len > 0 && (size_t) real_len < sizeof(real_file));
+    REQUIRE(metal_cache_copy_file(path_copy, real_file));
+    REQUIRE(unlink(path_copy) == 0);
+    REQUIRE(symlink(real_file, path_copy) == 0);
+    REQUIRE(stat(real_file, &st) == 0);
+    off_t real_size = st.st_size;
+    metal = metal_cache_create_gpu(log, dir, &cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    mtl_pass_cache_get_stats(metal->gpu, &s);
+    REQUIRE(s.archive_errors >= 1);
+    REQUIRE(!s.archive_active);
+    REQUIRE(lstat(path_copy, &st) == 0 && S_ISLNK(st.st_mode));
+    REQUIRE(stat(real_file, &st) == 0 && st.st_size == real_size);
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+    metal_cache_remove_dir(dir);
+
+    // ---- FIFO at archive path is rejected without blocking ----
+    REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "fifo"));
+    metal = metal_cache_create_gpu(log, dir, &cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    archive_path = mtl_pass_cache_archive_path(metal->gpu);
+    REQUIRE(archive_path && strlen(archive_path) < sizeof(path_copy));
+    strcpy(path_copy, archive_path);
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+    REQUIRE(mkfifo(path_copy, 0600) == 0);
+    metal = metal_cache_create_gpu(log, dir, &cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    mtl_pass_cache_get_stats(metal->gpu, &s);
+    REQUIRE(s.archive_errors >= 1);
+    REQUIRE(!s.archive_active);
+    REQUIRE(lstat(path_copy, &st) == 0 && S_ISFIFO(st.st_mode));
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+    metal_cache_remove_dir(dir);
+
+    // ---- existing archive with unsafe permissions is rejected ----
+    REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "filemode"));
+    metal = metal_cache_create_gpu(log, dir, &cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    archive_path = mtl_pass_cache_archive_path(metal->gpu);
+    REQUIRE(archive_path && strlen(archive_path) < sizeof(path_copy));
+    strcpy(path_copy, archive_path);
+    mtl_pass_cache_invalidate(metal->gpu);
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+    REQUIRE(chmod(path_copy, 0644) == 0);
+    metal = metal_cache_create_gpu(log, dir, &cache);
+    pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
+    REQUIRE(pass);
+    pl_pass_destroy(metal->gpu, &pass);
+    mtl_pass_cache_get_stats(metal->gpu, &s);
+    REQUIRE(s.archive_errors >= 1);
+    REQUIRE(!s.archive_active);
+    REQUIRE(stat(path_copy, &st) == 0 && (st.st_mode & 0777) == 0644);
+    pl_gpu_set_cache(metal->gpu, NULL);
+    pl_cache_destroy(&cache);
+    pl_metal_destroy(&metal);
+    metal_cache_remove_dir(dir);
+
+    printf("metal: archive safety/security tests ok\n");
+}
+
 int main()
 {
     pl_log log = pl_test_logger();
@@ -4459,6 +5479,11 @@ int main()
 
     // ---- recoverable command-buffer errors and fatal device failure ----
     metal_error_recovery_tests(log);
+
+    // ---- compiled Metal shader/pipeline cache ----
+    metal_shader_cache_tests(log);
+    metal_archive_cache_tests(log);
+    metal_archive_safety_tests(log);
 
     // ---- full libplacebo GPU test suite against the Metal backend ----
     printf("metal: --- running libplacebo gpu test suite ---\n");

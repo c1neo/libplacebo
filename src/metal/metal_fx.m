@@ -240,6 +240,7 @@ bool pl_metal_fx_upscale(pl_metal_fx fx, pl_gpu gpu, pl_tex src, pl_tex dst)
 
     mtl_drain_callbacks(gpu);
     struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_check_failed(p);
     if (metal_is_failed(p)) {
         pl_err(fx->log, "MetalFX: GPU is in a failed state");
         return false;

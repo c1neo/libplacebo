@@ -42,6 +42,9 @@ struct pl_metal_params {
 
 #define pl_metal_params(...) (&(struct pl_metal_params) { __VA_ARGS__ })
 
+// Optional persistence of compiled Metal pipeline archives is opt-in: set
+// PL_METAL_ARCHIVE_DIR to an absolute, user-owned cache directory before
+// creating the GPU. Without it, compiled objects are cached only in memory.
 PL_API pl_metal pl_metal_create(pl_log log, const struct pl_metal_params *params);
 PL_API void pl_metal_destroy(pl_metal *metal);
 PL_API pl_metal pl_metal_get(pl_gpu gpu);

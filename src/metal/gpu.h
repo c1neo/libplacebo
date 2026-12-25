@@ -109,6 +109,7 @@ struct mtl_timer_segment;
 struct mtl_cb_state;
 struct pl_tex_metal;
 struct pl_buf_metal;
+struct mtl_shader_cache;
 
 // Bounded pool of completed counter sample buffers (see gpu.m).
 #define MTL_TIMER_POOL_MAX 4
@@ -234,6 +235,8 @@ struct pl_gpu_metal {
     bool failed;            // permanent backend failure
     bool is_failed;         // alias kept for source compatibility
 
+    struct mtl_shader_cache *shader_cache; // compiled Metal objects (gpu_pass.m)
+
     struct pl_metal_t *metal; // owning public wrapper, for pl_metal_get()
 };
 
@@ -292,17 +295,36 @@ struct pl_buf_metal {
 
 // Per-pass private. One of render_pso / compute_pso is set.
 struct pl_pass_metal {
-    void *vert_lib;         // id<MTLLibrary>
-    void *frag_lib;
-    void *comp_lib;
-    void *vert_fn;          // id<MTLFunction>
-    void *frag_fn;
-    void *comp_fn;
-    void *render_pso;       // id<MTLRenderPipelineState>
-    void *compute_pso;      // id<MTLComputePipelineState>
+    void *render_pso;       // id<MTLRenderPipelineState> (+1 retained)
+    void *compute_pso;      // id<MTLComputePipelineState> (+1 retained)
     int push_constant_slot; // MSL [[buffer(N)]] for push consts, -1 if none
     int compute_threads[3]; // threadgroup size from GLSL local_size
     NSUInteger max_threads_per_threadgroup; // cached pso.maxTotalThreadsPerThreadgroup
+};
+
+// Diagnostic counters for the per-GPU compiled shader/pipeline cache.
+struct mtl_shader_cache_stats {
+    uint64_t stage_lookups;
+    uint64_t stage_hits;
+    uint64_t stage_misses;
+    uint64_t library_compiles;
+    uint64_t pipeline_lookups;
+    uint64_t pipeline_hits;
+    uint64_t pipeline_misses;
+    uint64_t pipeline_compiles;
+    uint64_t evictions;
+    uint64_t invalidations;
+    uint64_t archive_adds;
+    uint64_t archive_loads;
+    uint64_t archive_saves;
+    uint64_t archive_conflicts;
+    uint64_t archive_errors;
+    uint64_t stage_entries;
+    uint64_t pipeline_entries;
+    uint64_t stage_capacity;
+    uint64_t pipeline_capacity;
+    uint64_t key_version;
+    bool archive_active;
 };
 
 // Internal creation entry point. `mtl_device`/`mtl_queue` are opaque ObjC
@@ -357,6 +379,7 @@ static inline bool metal_is_failed(struct pl_gpu_metal *p)
     return false;
 }
 void    mtl_mark_failed(struct pl_gpu_metal *p);
+void    mtl_check_failed(struct pl_gpu_metal *p);
 
 static inline void metal_stamp_buf(struct pl_gpu_metal *p, pl_buf buf)
 {
@@ -403,6 +426,20 @@ int     mtl_desc_namespace(pl_gpu, enum pl_desc_type type);
 pl_pass mtl_pass_create(pl_gpu, const struct pl_pass_params *);
 void    mtl_pass_destroy(pl_gpu, pl_pass);
 void    mtl_pass_run(pl_gpu, const struct pl_pass_run_params *);
+void    mtl_pass_cache_invalidate(pl_gpu);
+void    mtl_pass_cache_invalidate_priv(struct pl_gpu_metal *p);
+void    mtl_pass_cache_on_failure_priv(struct pl_gpu_metal *p);
+void    mtl_pass_cache_destroy(pl_gpu);
+// Internal cache diagnostics/test seams (gpu_pass.m).
+void    mtl_pass_cache_get_stats(pl_gpu, struct mtl_shader_cache_stats *out);
+void    mtl_pass_cache_set_key_version(pl_gpu, uint64_t version);
+void    mtl_pass_cache_set_archive_dir(pl_gpu, const char *dir);
+void    mtl_pass_cache_set_capacity_for_test(pl_gpu, uint64_t stage_cap,
+                                             uint64_t pipe_cap);
+void    mtl_pass_cache_test_fail_next_archive_add(pl_gpu);
+void    mtl_pass_cache_test_fail_next_entry_rename(pl_gpu);
+bool    mtl_pass_cache_test_peek_stage(pl_gpu, void **library, void **function);
+const char *mtl_pass_cache_archive_path(pl_gpu);
 void    mtl_gpu_finish(pl_gpu);
 void    mtl_gpu_flush(pl_gpu);
 
