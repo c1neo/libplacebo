@@ -13,9 +13,10 @@ if metal_build.allowed()
     'metal/gpu_pass.m',
     'metal/gpu.m',
     'metal/metal.m',
+    'metal/metal_fx.m',
     'metal/swapchain.m',
   ]
   build_deps += dependency('appleframeworks',
-    modules: ['Metal', 'Foundation', 'QuartzCore', 'CoreGraphics'])
+    modules: ['Metal', 'Foundation', 'QuartzCore', 'CoreGraphics', 'MetalFX'])
   build_deps += spirv_cross_dep
 endif

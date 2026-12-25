@@ -68,6 +68,29 @@ PL_API pl_swapchain pl_metal_create_swapchain(pl_metal metal,
 // Wrap an externally-owned MTLTexture (bridged to void *) as a renderable pl_tex.
 PL_API pl_tex pl_metal_wrap_tex(pl_metal metal, void *mtl_texture);
 
+// MetalFX spatial upscaler (classic MTLFXSpatialScaler).
+typedef struct pl_metal_fx_t *pl_metal_fx;
+
+struct pl_metal_fx_params {
+    int input_w, input_h;
+    int output_w, output_h;
+    pl_fmt input_format;
+    pl_fmt output_format;
+    // Target signal color space; selects MetalFX colorProcessingMode automatically.
+    struct pl_color_space color;
+};
+#define pl_metal_fx_params(...) (&(struct pl_metal_fx_params) { __VA_ARGS__ })
+
+PL_API pl_metal_fx pl_metal_fx_create(pl_metal metal, const struct pl_metal_fx_params *params);
+PL_API void pl_metal_fx_destroy(pl_metal_fx *fx);
+
+// Encode a MetalFX spatial upscale from `src` into `dst` into the Metal gpu's pending
+// command buffer. src/dst must be Metal-backend pl_tex with the formats/dimensions
+// passed at creation. dst must use private storage. Ordered after previously encoded
+// libplacebo work; caller flushes/presents as usual. MetalFX spatial upscaling is
+// opaque-only: it ignores input alpha and always writes alpha = 1.0.
+PL_API bool pl_metal_fx_upscale(pl_metal_fx fx, pl_gpu gpu, pl_tex src, pl_tex dst);
+
 PL_API_END
 
 #endif // LIBPLACEBO_METAL_H_
