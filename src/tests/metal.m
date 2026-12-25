@@ -7455,6 +7455,26 @@ static void metal_teardown_cb(void *priv)
     struct metal_teardown_ctx *c = priv;
     atomic_fetch_add_explicit(&c->calls, 1, memory_order_relaxed);
 
+    // Status queries report FAILED during teardown but still consume any
+    // pending recovered status.
+    struct pl_gpu_metal *p = PL_PRIV(c->gpu);
+    REQUIRE(p->recover_errors > p->recover_consumed);
+    REQUIRE(pl_metal_take_recovery(c->metal) == PL_METAL_RECOVERY_FAILED);
+    REQUIRE(p->recover_errors == p->recover_consumed);
+    bool recovered = true;
+    REQUIRE(!pl_metal_recover_ex(c->metal, &recovered));
+    REQUIRE(!recovered);
+    p->recover_errors++;
+    REQUIRE(!pl_metal_recover(c->metal));
+    REQUIRE(p->recover_errors != p->recover_consumed);
+    recovered = false;
+    REQUIRE(!pl_metal_recover_ex(c->metal, &recovered));
+    REQUIRE(recovered);
+    REQUIRE(p->recover_errors == p->recover_consumed);
+    recovered = true;
+    REQUIRE(!pl_metal_recover_ex(c->metal, &recovered));
+    REQUIRE(!recovered);
+
     // New GPU work is rejected during teardown.
     pl_buf buf = pl_buf_create(c->gpu, pl_buf_params(
         .size = 16, .host_writable = true));
@@ -7545,12 +7565,14 @@ static void metal_teardown_reentry_test(pl_log log)
     struct metal_teardown_ctx c = {
         .gpu = gpu, .metal = m, .tex = tex,
     };
-    // Leave work pending to drain during pl_metal_destroy().
+    // Leave work pending to drain during pl_metal_destroy(), with a
+    // recoverable error to observe a pending recovery status during teardown.
     REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
         .tex = tex, .buf = buf,
         .callback = metal_teardown_cb, .priv = &c,
     )));
     pl_buf_destroy(gpu, &buf);
+    mtl_test_inject_cb_error(PL_PRIV(gpu), 1);
 
     pl_metal_destroy(&m);
     REQUIRE(m == NULL);

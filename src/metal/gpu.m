@@ -1499,10 +1499,10 @@ bool mtl_gpu_recover_ex(pl_gpu gpu, bool *recovered)
             mtl_wait_all_committed(p);
             ret = !metal_is_failed(p);
         }
-        if (recovered) {
-            *recovered = p->recover_errors != p->recover_consumed;
-            p->recover_consumed = p->recover_errors;
-        }
+    }
+    if (recovered) {
+        *recovered = p->recover_errors != p->recover_consumed;
+        p->recover_consumed = p->recover_errors;
     }
     mtl_gpu_unlock(p);
     if (outer)
@@ -1523,6 +1523,7 @@ enum mtl_recovery_status mtl_gpu_take_recovery(pl_gpu gpu)
     enum mtl_recovery_status ret = MTL_RECOVERY_NONE;
     if (p->destroying) {
         ret = MTL_RECOVERY_FAILED;
+        p->recover_consumed = p->recover_errors;
     } else {
         mtl_process_cb_errors(p);
         mtl_check_failed(p);
