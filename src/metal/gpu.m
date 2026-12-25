@@ -1,0 +1,873 @@
+/*
+ * This file is part of libplacebo.
+ *
+ * libplacebo is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * libplacebo is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/* Metal GPU backend for libplacebo — gpu object, synchronization and vtable.
+ * Command encoding is batched into a single pending MTLCommandBuffer. Each
+ * commit signals an MTLSharedEvent with a generation counter; resources are
+ * stamped with the current generation and waits synchronize on that event.
+ * MRC (no -fobjc-arc): objects are explicitly retained/released.
+ */
+
+#import <Metal/Metal.h>
+
+#include <stdatomic.h>
+#include <unistd.h>
+
+#include "gpu.h"
+
+static const struct pl_gpu_fns pl_fns_metal;
+
+static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
+                                     id<MTLCommandBuffer> cb);
+static void mtl_timers_discard_pending(struct pl_gpu_metal *p);
+static void mtl_callback_commit_pending(struct pl_gpu_metal *p,
+                                        id<MTLCommandBuffer> cb);
+static void mtl_drain_callbacks_impl(pl_gpu gpu, bool force);
+
+// ---- refcounted shared failure flag --------------------------------------
+
+static struct mtl_failed_flag *mtl_failed_create(void)
+{
+    struct mtl_failed_flag *f = malloc(sizeof(*f));
+    if (!f)
+        return NULL;
+    atomic_init(&f->refs, 1);
+    atomic_init(&f->failed, 0);
+    atomic_init(&f->pending_timers, 0);
+    return f;
+}
+
+static void mtl_failed_retain(struct mtl_failed_flag *f)
+{
+    if (f)
+        atomic_fetch_add_explicit(&f->refs, 1, memory_order_relaxed);
+}
+
+static void mtl_failed_release(struct mtl_failed_flag *f)
+{
+    if (!f)
+        return;
+    if (atomic_fetch_sub_explicit(&f->refs, 1, memory_order_acq_rel) == 1)
+        free(f);
+}
+
+void mtl_mark_failed(struct pl_gpu_metal *p)
+{
+    p->failed = true;
+    p->is_failed = true;
+    if (p->cb_failed)
+        atomic_store_explicit(&p->cb_failed->failed, 1, memory_order_release);
+}
+
+// ---- deferred asynchronous callbacks -------------------------------------
+//
+// Callbacks must only run on the render thread and never concurrently. The
+// Metal completion handler marks its tasks ready and releases its references;
+// the render thread drains ready tasks from GPU entry points. Tasks remain
+// alive across gpu destruction until both the command buffer handler and the
+// drain have released them.
+
+struct mtl_callback_task {
+    _Atomic int refs;
+    _Atomic int ready;
+    uint64_t gen;
+    void (*callback)(void *);
+    void *priv;
+    struct mtl_callback_task *next;
+};
+
+struct mtl_callback_batch {
+    struct mtl_callback_task **tasks;
+    size_t count;
+};
+
+static inline void mtl_callback_task_retain(struct mtl_callback_task *t)
+{
+    atomic_fetch_add_explicit(&t->refs, 1, memory_order_relaxed);
+}
+
+static void mtl_callback_task_release(struct mtl_callback_task *t)
+{
+    if (!t)
+        return;
+    if (atomic_fetch_sub_explicit(&t->refs, 1, memory_order_acq_rel) == 1)
+        pl_free(t);
+}
+
+void mtl_callback_add(pl_gpu gpu, void (*callback)(void *), void *priv)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    if (!callback)
+        return;
+
+    if (!p->pending_cb) {
+        // No command buffer exists to order against; complete immediately.
+        callback(priv);
+        return;
+    }
+
+    struct mtl_callback_task *t = pl_zalloc(NULL, sizeof(*t));
+    atomic_init(&t->refs, 1);
+    atomic_init(&t->ready, 0);
+    t->gen = p->current_gen;
+    t->callback = callback;
+    t->priv = priv;
+
+    if (p->callbacks_tail)
+        p->callbacks_tail->next = t;
+    else
+        p->callbacks_head = t;
+    p->callbacks_tail = t;
+
+    if (p->num_cb_callbacks == p->cap_cb_callbacks) {
+        size_t newcap = p->cap_cb_callbacks ? p->cap_cb_callbacks * 2 : 16;
+        p->cb_callbacks = pl_realloc(NULL, p->cb_callbacks,
+                                     newcap * sizeof(*p->cb_callbacks));
+        p->cap_cb_callbacks = newcap;
+    }
+    p->cb_callbacks[p->num_cb_callbacks++] = t;
+}
+
+static void mtl_callback_commit_pending(struct pl_gpu_metal *p,
+                                        id<MTLCommandBuffer> cb)
+{
+    size_t count = p->num_cb_callbacks;
+    p->num_cb_callbacks = 0;
+    if (!count)
+        return;
+
+    struct mtl_callback_batch *batch = pl_alloc(NULL, sizeof(*batch));
+    batch->count = count;
+    batch->tasks = pl_alloc(NULL, count * sizeof(*batch->tasks));
+    memcpy(batch->tasks, p->cb_callbacks, count * sizeof(*batch->tasks));
+    for (size_t i = 0; i < count; i++)
+        mtl_callback_task_retain(batch->tasks[i]);
+
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
+        (void) c;
+        for (size_t i = 0; i < batch->count; i++) {
+            atomic_store_explicit(&batch->tasks[i]->ready, 1,
+                                  memory_order_release);
+            mtl_callback_task_release(batch->tasks[i]);
+        }
+        pl_free(batch->tasks);
+        pl_free(batch);
+    }];
+}
+
+static bool mtl_callback_task_ready(struct pl_gpu_metal *p,
+                                    struct mtl_callback_task *t)
+{
+    if (atomic_load_explicit(&t->ready, memory_order_acquire))
+        return true;
+    if (p->sync_event) {
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+        if (ev.signaledValue >= t->gen)
+            return true;
+    }
+    return false;
+}
+
+static void mtl_drain_callbacks_impl(pl_gpu gpu, bool force)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    while (p->callbacks_head) {
+        struct mtl_callback_task *t = p->callbacks_head;
+        if (!force && !mtl_callback_task_ready(p, t))
+            break;
+        p->callbacks_head = t->next;
+        if (!p->callbacks_head)
+            p->callbacks_tail = NULL;
+        void (*cb)(void *) = t->callback;
+        void *priv = t->priv;
+        atomic_store_explicit(&t->ready, 1, memory_order_relaxed);
+        mtl_callback_task_release(t); // drop the queue's reference
+        if (cb)
+            cb(priv);
+    }
+}
+
+void mtl_drain_callbacks(pl_gpu gpu)
+{
+    mtl_drain_callbacks_impl(gpu, false);
+}
+
+// ---- command buffer / generation synchronization -------------------------
+
+bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
+{
+    if (!p->pending_cb)
+        return true;
+    if (!p->pending_work) {
+        if (wait && p->current_gen > 1)
+            return metal_wait_gen(p, p->current_gen - 1, UINT64_MAX);
+        return true;
+    }
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) p->pending_cb;
+        id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>) p->sync_event;
+
+        // Signal the sync event with this CB's generation before committing.
+        if (event)
+            [cb encodeSignalEvent:event value:p->current_gen];
+
+        // Completion handlers run on another thread and may outlive the gpu,
+        // so they only touch the refcounted, atomically accessed failed flag.
+        struct mtl_failed_flag *flag = p->cb_failed;
+        if (flag) {
+            mtl_failed_retain(flag);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
+                if (c.status == MTLCommandBufferStatusError)
+                    atomic_store_explicit(&flag->failed, 1, memory_order_release);
+                mtl_failed_release(flag);
+            }];
+        }
+
+        // Timers registered against this batch are sampled once the command
+        // buffer finishes. The handler owns references to the timer objects,
+        // so destroying a timer before completion cannot cause a UAF.
+        mtl_timer_commit_pending(p, cb);
+        mtl_callback_commit_pending(p, cb);
+
+        [cb commit];
+        p->pending_work = false;
+        if (wait)
+            [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError)
+            mtl_mark_failed(p);
+
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) p->queue;
+        id<MTLCommandBuffer> next = queue ? [queue commandBuffer] : nil;
+        if (!next) {
+            mtl_mark_failed(p);
+            [cb release];
+            p->pending_cb = NULL;
+            return false;
+        }
+
+        [next retain];
+        [cb release];
+        p->pending_cb = (__bridge void *) next;
+        p->current_gen++;
+        return true;
+    }
+}
+
+bool metal_wait_gen(struct pl_gpu_metal *p, uint64_t gen, uint64_t timeout)
+{
+    if (gen == 0)
+        return true;
+    if (!p->sync_event)
+        return false;
+
+    id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>) p->sync_event;
+    if (event.signaledValue >= gen)
+        return true;
+
+    if (gen >= p->current_gen && p->pending_work)
+        metal_advance_cmd_buffer(p, false);
+
+    // A failed command buffer never reaches its signal, so wait in slices and
+    // give up once a failure has been recorded.
+    uint64_t left = timeout == UINT64_MAX ? UINT64_MAX
+                    : timeout / 1000000ULL + (timeout % 1000000ULL != 0);
+    while (left > 0 && event.signaledValue < gen && !metal_is_failed(p)) {
+        uint64_t slice = PL_MIN(left, (uint64_t) 100);
+        [event waitUntilSignaledValue:gen timeoutMS:slice];
+        if (left != UINT64_MAX)
+            left -= slice;
+    }
+
+    if (event.signaledValue < gen && metal_is_failed(p)) {
+        if (timeout != 0)
+            pl_err(p->log, "Metal command buffer failed, abandoning wait");
+        return false;
+    }
+    return event.signaledValue >= gen;
+}
+
+// ---- streaming buffers (inline vertex/index data) ------------------------
+
+static void mtl_stream_buf_destroy(struct mtl_stream_buf *stream)
+{
+    for (size_t i = 0; i < stream->num_slots; i++) {
+        if (stream->slots[i].buf)
+            [(__bridge id<MTLBuffer>) stream->slots[i].buf release];
+    }
+    pl_free(stream->slots);
+    stream->slots = NULL;
+    stream->num_slots = stream->cap_slots = 0;
+    stream->next = 0;
+}
+
+static bool mtl_stream_slot_reusable(struct pl_gpu_metal *p,
+                                     struct mtl_stream_slot *slot)
+{
+    if (!slot->buf || !slot->last_gen)
+        return true;
+    if (slot->last_gen == p->current_gen)
+        return false;
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+    return ev && ev.signaledValue >= slot->last_gen;
+}
+
+void *mtl_stream_upload(pl_gpu gpu, struct mtl_stream_buf *stream,
+                        const void *data, size_t size, size_t *out_offset)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+
+    // Append to a slot already used by the current pending command buffer.
+    for (size_t i = 0; i < stream->num_slots; i++) {
+        struct mtl_stream_slot *slot = &stream->slots[i];
+        if (!slot->buf || slot->last_gen != p->current_gen)
+            continue;
+        size_t aligned_used = PL_ALIGN2(slot->used, 256);
+        if (aligned_used <= slot->size && size <= slot->size - aligned_used) {
+            uint8_t *dst =
+                (uint8_t *) ((__bridge id<MTLBuffer>) slot->buf).contents;
+            if (!dst)
+                return NULL;
+            memcpy(dst + aligned_used, data, size);
+            *out_offset = aligned_used;
+            slot->used = aligned_used + size;
+            return slot->buf;
+        }
+    }
+
+    // Pick a reusable (free/completed) slot round-robin, then an older
+    // in-flight slot whose buffer can be released safely (Metal retains it).
+    size_t n = stream->num_slots;
+    size_t pick = SIZE_MAX;
+    bool reusable = false;
+    bool fresh_slot = false;
+    if (n) {
+        for (size_t k = 0; k < n; k++) {
+            size_t i = (stream->next + k) % n;
+            if (mtl_stream_slot_reusable(p, &stream->slots[i])) {
+                pick = i;
+                reusable = true;
+                break;
+            }
+        }
+        if (pick == SIZE_MAX) {
+            for (size_t k = 0; k < n; k++) {
+                size_t i = (stream->next + k) % n;
+                if (stream->slots[i].last_gen != p->current_gen) {
+                    pick = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (pick == SIZE_MAX) {
+        // All slots belong to the current batch and are full: grow the ring
+        // for this frame rather than reusing in-use storage.
+        if (stream->num_slots == stream->cap_slots) {
+            size_t newcap = stream->cap_slots ? stream->cap_slots * 2 : 3;
+            stream->slots = pl_realloc(NULL, stream->slots,
+                                       newcap * sizeof(*stream->slots));
+            stream->cap_slots = newcap;
+        }
+        pick = stream->num_slots++;
+        memset(&stream->slots[pick], 0, sizeof(stream->slots[pick]));
+        reusable = true;
+        fresh_slot = true;
+    }
+    struct mtl_stream_slot *slot = &stream->slots[pick];
+    stream->next = (unsigned) ((pick + 1) % stream->num_slots);
+
+    if (!fresh_slot && reusable && slot->buf && slot->size >= size) {
+        uint8_t *dst =
+            (uint8_t *) ((__bridge id<MTLBuffer>) slot->buf).contents;
+        if (!dst)
+            return NULL;
+        memcpy(dst, data, size);
+        *out_offset = 0;
+        slot->used = size;
+        slot->last_gen = p->current_gen;
+        return slot->buf;
+    }
+
+    size_t old_size = slot->buf ? slot->size : 0;
+    size_t new_size;
+    if (old_size) {
+        new_size = PL_MAX(old_size, (size_t) (16 * 1024));
+        if (reusable) {
+            while (new_size < size) {
+                if (new_size > SIZE_MAX / 2) {
+                    new_size = size;
+                    break;
+                }
+                new_size *= 2;
+            }
+        } else if (new_size < size) {
+            new_size = size;
+        }
+    } else {
+        new_size = PL_MAX((size_t) (16 * 1024), size);
+    }
+
+    id<MTLBuffer> buf = [mtl_device(gpu)
+        newBufferWithLength:new_size
+                    options:MTLResourceStorageModeShared |
+                            MTLResourceCPUCacheModeWriteCombined];
+    if (!buf)
+        return NULL;
+    if (slot->buf)
+        [(__bridge id<MTLBuffer>) slot->buf release];
+    slot->buf = (__bridge void *) buf;
+    slot->size = new_size;
+
+    uint8_t *dst = (uint8_t *) buf.contents;
+    if (!dst)
+        return NULL;
+    memcpy(dst, data, size);
+    *out_offset = 0;
+    slot->used = size;
+    slot->last_gen = p->current_gen;
+    return slot->buf;
+}
+
+// ---- gpu lifecycle / flush ------------------------------------------------
+
+void mtl_gpu_destroy(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+
+    // Complete any pending work and wait for the last committed generation
+    // so deferred callbacks can safely release GPU-backed resources. Callbacks
+    // are drained while the gpu object is still fully valid: they may destroy
+    // pl_buf/pl_tex wrappers that re-enter this gpu.
+    if (p->queue) {
+        if (p->pending_cb && p->pending_work)
+            metal_advance_cmd_buffer(p, true);
+        else if (p->current_gen > 1)
+            metal_wait_gen(p, p->current_gen - 1, UINT64_MAX);
+    }
+    mtl_drain_callbacks_impl(gpu, true);
+
+    for (int s = 0; s < PL_TEX_SAMPLE_MODE_COUNT; s++) {
+        for (int a = 0; a < PL_TEX_ADDRESS_MODE_COUNT; a++) {
+            if (p->samplers[s][a])
+                [(__bridge id<MTLSamplerState>) p->samplers[s][a] release];
+        }
+    }
+
+    pl_spirv_destroy(&p->spirv);
+    mtl_stream_buf_destroy(&p->vbuf);
+    mtl_stream_buf_destroy(&p->ibuf);
+
+    // Drop any timers that were never committed and free staging buffers.
+    // Buffers still referenced by already-committed command buffers are
+    // retained by Metal until those command buffers complete.
+    mtl_timers_discard_pending(p);
+    pl_free(p->pending_timers);
+    p->pending_timers = NULL;
+    p->cap_pending_timers = 0;
+    pl_free(p->cb_callbacks);
+    p->cb_callbacks = NULL;
+    p->cap_cb_callbacks = 0;
+    mtl_stage_pool_destroy(p);
+
+    if (p->pending_cb)
+        [(__bridge id<MTLCommandBuffer>) p->pending_cb release];
+    if (p->sync_event)
+        [(__bridge id<MTLSharedEvent>) p->sync_event release];
+    if (p->cb_failed)
+        mtl_failed_release(p->cb_failed);
+    if (p->queue)
+        [(__bridge id<MTLCommandQueue>) p->queue release];
+    if (p->device)
+        [(__bridge id<MTLDevice>) p->device release];
+
+    pl_free((void *) gpu);
+}
+
+bool mtl_gpu_is_failed(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    return metal_is_failed(p);
+}
+
+void mtl_gpu_finish(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    if (p->pending_cb && p->pending_work) {
+        metal_advance_cmd_buffer(p, true);
+    } else if (p->current_gen > 1) {
+        metal_wait_gen(p, p->current_gen - 1, UINT64_MAX);
+    }
+    // Metal completion handlers may run asynchronously shortly after the
+    // command buffer finishes. pl_gpu_finish() guarantees pending timer
+    // results are available, so wait for our timer handler(s) to publish.
+    if (p->cb_failed) {
+        while (atomic_load_explicit(&p->cb_failed->pending_timers,
+                                    memory_order_acquire) > 0)
+        {
+            usleep(50);
+        }
+    }
+    mtl_drain_callbacks(gpu);
+}
+
+void mtl_gpu_flush(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_drain_callbacks(gpu);
+    if (!p->pending_cb || !p->pending_work)
+        return;
+    metal_advance_cmd_buffer(p, false);
+}
+
+// ---- GPU timers ----------------------------------------------------------
+//
+// Metal exposes per-command-buffer GPU timestamps (GPUStartTime/GPUEndTime, in
+// seconds) once the buffer has completed. Because libplacebo batches all
+// passes/blits/MetalFX work of a frame into a single pending command buffer,
+// every timer registered for that command buffer reports the frame's total
+// GPU time. This is intentional: it preserves batching while providing an
+// objective total-frame GPU timing sample (splitting into one command buffer
+// per pass would serialize the GPU and regress performance).
+//
+// A timer may be registered at most once per pending command buffer. Samples
+// are published by a command buffer completion handler into a small ring and
+// consumed by mtl_timer_query() (0 means no sample ready yet). The completion
+// handler owns references to the timer objects, so timers can be destroyed
+// while their command buffer is still in flight.
+
+#define MTL_TIMER_RING 8
+
+struct pl_timer_t {
+    atomic_flag lock;
+    _Atomic int refs;
+    bool destroyed;
+    uint64_t samples[MTL_TIMER_RING];
+    unsigned head; // next sample to pop
+    unsigned count;
+    uint64_t registered_gen; // pending_cb generation already registered for
+};
+
+struct mtl_timer_batch {
+    struct pl_timer_t **timers;
+    size_t count;
+};
+
+static inline void mtl_timer_lock(struct pl_timer_t *t)
+{
+    while (atomic_flag_test_and_set_explicit(&t->lock, memory_order_acquire))
+        ;
+}
+
+static inline void mtl_timer_unlock(struct pl_timer_t *t)
+{
+    atomic_flag_clear_explicit(&t->lock, memory_order_release);
+}
+
+static inline void mtl_timer_retain(struct pl_timer_t *t)
+{
+    atomic_fetch_add_explicit(&t->refs, 1, memory_order_relaxed);
+}
+
+static void mtl_timer_release(struct pl_timer_t *t)
+{
+    if (!t)
+        return;
+    if (atomic_fetch_sub_explicit(&t->refs, 1, memory_order_acq_rel) == 1)
+        pl_free(t);
+}
+
+static void mtl_timer_publish(struct pl_timer_t *t, uint64_t sample)
+{
+    mtl_timer_lock(t);
+    if (!t->destroyed && sample) {
+        if (t->count == MTL_TIMER_RING) {
+            t->head = (t->head + 1) % MTL_TIMER_RING;
+            t->count--;
+        }
+        t->samples[(t->head + t->count) % MTL_TIMER_RING] = sample;
+        t->count++;
+    }
+    mtl_timer_unlock(t);
+}
+
+static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
+                                     id<MTLCommandBuffer> cb)
+{
+    size_t count = p->num_pending_timers;
+    p->num_pending_timers = 0;
+    if (!count)
+        return;
+
+    struct mtl_timer_batch *batch = pl_alloc(NULL, sizeof(*batch));
+    batch->count = count;
+    batch->timers = pl_alloc(NULL, count * sizeof(*batch->timers));
+    memcpy(batch->timers, p->pending_timers,
+           count * sizeof(*batch->timers));
+
+    struct mtl_failed_flag *flag = p->cb_failed;
+    if (flag) {
+        mtl_failed_retain(flag);
+        atomic_fetch_add_explicit(&flag->pending_timers, 1,
+                                  memory_order_release);
+    }
+
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
+        CFTimeInterval elapsed = c.GPUEndTime - c.GPUStartTime;
+        uint64_t ns = elapsed > 0 ? (uint64_t) (elapsed * 1e9) : 1;
+        if (!ns)
+            ns = 1;
+        for (size_t i = 0; i < batch->count; i++) {
+            mtl_timer_publish(batch->timers[i], ns);
+            mtl_timer_release(batch->timers[i]);
+        }
+        pl_free(batch->timers);
+        pl_free(batch);
+        if (flag) {
+            atomic_fetch_sub_explicit(&flag->pending_timers, 1,
+                                      memory_order_release);
+            mtl_failed_release(flag);
+        }
+    }];
+}
+
+static void mtl_timers_discard_pending(struct pl_gpu_metal *p)
+{
+    for (size_t i = 0; i < p->num_pending_timers; i++)
+        mtl_timer_release(p->pending_timers[i]);
+    p->num_pending_timers = 0;
+}
+
+static pl_timer mtl_timer_create(pl_gpu gpu)
+{
+    (void) gpu;
+    pl_timer t = pl_zalloc(NULL, sizeof(*t));
+    atomic_flag_clear(&t->lock);
+    atomic_init(&t->refs, 1);
+    return t;
+}
+
+static void mtl_timer_destroy(pl_gpu gpu, pl_timer t)
+{
+    (void) gpu;
+    mtl_timer_lock(t);
+    t->destroyed = true;
+    t->head = t->count = 0;
+    mtl_timer_unlock(t);
+    mtl_timer_release(t);
+}
+
+static uint64_t mtl_timer_query(pl_gpu gpu, pl_timer t)
+{
+    (void) gpu;
+    uint64_t sample = 0;
+    mtl_timer_lock(t);
+    if (t->count) {
+        sample = t->samples[t->head];
+        t->head = (t->head + 1) % MTL_TIMER_RING;
+        t->count--;
+    }
+    mtl_timer_unlock(t);
+    return sample;
+}
+
+void mtl_timer_begin(pl_gpu gpu, pl_timer timer)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    if (!timer || !p->pending_cb)
+        return;
+
+    // All work in one pending command buffer shares the same GPU timing;
+    // don't duplicate samples if a timer is reused within the same batch.
+    if (timer->registered_gen == p->current_gen)
+        return;
+
+    if (p->num_pending_timers == p->cap_pending_timers) {
+        size_t newcap = p->cap_pending_timers ? p->cap_pending_timers * 2 : 16;
+        p->pending_timers = pl_realloc(NULL, p->pending_timers,
+                                       newcap * sizeof(*p->pending_timers));
+        p->cap_pending_timers = newcap;
+    }
+
+    mtl_timer_retain(timer);
+    p->pending_timers[p->num_pending_timers++] = timer;
+    timer->registered_gen = p->current_gen;
+}
+
+// ---- vtable + creation ----------------------------------------------------
+
+static const struct pl_gpu_fns pl_fns_metal = {
+    .destroy        = mtl_gpu_destroy,
+    .tex_create     = mtl_tex_create,
+    .tex_destroy    = mtl_tex_destroy,
+    .tex_invalidate = mtl_tex_invalidate,
+    .tex_clear_ex   = mtl_tex_clear_ex,
+    .tex_blit       = mtl_tex_blit,
+    .tex_upload     = mtl_tex_upload,
+    .tex_download   = mtl_tex_download,
+    .tex_poll       = mtl_tex_poll,
+    .buf_create     = mtl_buf_create,
+    .buf_destroy    = mtl_buf_destroy,
+    .buf_write      = mtl_buf_write,
+    .buf_read       = mtl_buf_read,
+    .buf_copy       = mtl_buf_copy,
+    .buf_poll       = mtl_buf_poll,
+    .desc_namespace = mtl_desc_namespace,
+    .pass_create    = mtl_pass_create,
+    .pass_destroy   = mtl_pass_destroy,
+    .pass_run       = mtl_pass_run,
+    .timer_create   = mtl_timer_create,
+    .timer_destroy  = mtl_timer_destroy,
+    .timer_query    = mtl_timer_query,
+    .gpu_flush      = mtl_gpu_flush,
+    .gpu_finish     = mtl_gpu_finish,
+    .gpu_is_failed  = mtl_gpu_is_failed,
+};
+
+pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
+{
+    @autoreleasepool {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>) mtl_device;
+        if (!dev) {
+            pl_err(log, "Metal: no device available");
+            return NULL;
+        }
+        if (![dev supportsFamily:MTLGPUFamilyApple7]) {
+            const char *name = dev.name ? [dev.name UTF8String] : "unknown";
+            pl_err(log, "Metal device '%s' is not an Apple7 or newer GPU, which "
+                   "is required", name);
+            return NULL;
+        }
+
+        id<MTLCommandQueue> queue = nil;
+        if (mtl_queue) {
+            queue = (__bridge id<MTLCommandQueue>) mtl_queue;
+            if ([queue device] != dev) {
+                pl_err(log, "Metal: supplied command queue belongs to a "
+                       "different device");
+                return NULL;
+            }
+        }
+
+        struct pl_gpu_t *gpu = pl_zalloc_obj(NULL, gpu, struct pl_gpu_metal);
+        gpu->log = log;
+        struct pl_gpu_metal *p = PL_PRIV(gpu);
+        p->impl = pl_fns_metal;
+        p->log = log;
+
+        [dev retain]; // gpu owns its own reference
+        p->device = (__bridge void *) dev;
+
+        if (queue) {
+            [queue retain];
+        } else {
+            queue = [dev newCommandQueue]; // +1 owned by gpu
+            if (!queue) {
+                PL_ERR(gpu, "Metal: failed creating command queue");
+                goto error;
+            }
+        }
+        p->queue = (__bridge void *) queue;
+
+        p->cb_failed = mtl_failed_create();
+        if (!p->cb_failed) {
+            PL_ERR(gpu, "Metal: failed allocating failure flag");
+            goto error;
+        }
+
+        id<MTLSharedEvent> event = [dev newSharedEvent]; // +1 owned by gpu
+        if (!event) {
+            PL_ERR(gpu, "Metal: failed creating shared event");
+            goto error;
+        }
+        p->sync_event = (__bridge void *) event;
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) {
+            PL_ERR(gpu, "Metal: failed creating initial command buffer");
+            goto error;
+        }
+        [cb retain];
+        p->pending_cb = (__bridge void *) cb;
+        p->current_gen = 1;
+
+        // SPIR-V compiler (needed for GLSL → SPIR-V → MSL pipeline).
+        uint32_t spv_ver = PL_SPV_VERSION(1, 3);
+        p->spirv = pl_spirv_create(log, (struct pl_spirv_version) {
+            .env_version = pl_spirv_version_to_vulkan(spv_ver),
+            .spv_version = spv_ver,
+        });
+        if (!p->spirv) {
+            PL_ERR(gpu, "Failed creating SPIR-V compiler (no shaderc/glslang?)");
+            goto error;
+        }
+
+        gpu->glsl.version = 450;
+        gpu->glsl.vulkan = true;
+        gpu->glsl.compute = true;
+        gpu->glsl.max_group_threads = 1024;
+        gpu->glsl.max_group_size[0] = 1024;
+        gpu->glsl.max_group_size[1] = 1024;
+        gpu->glsl.max_group_size[2] = 64;
+        NSUInteger tg_mem = dev.maxThreadgroupMemoryLength;
+        gpu->glsl.max_shmem_size = tg_mem ? (size_t) tg_mem : (32u << 10);
+
+        size_t max_buf = (size_t) dev.maxBufferLength;
+        if (!max_buf)
+            max_buf = 256u << 20;
+        size_t max_ubo = PL_MIN(max_buf, (size_t) (64 * 1024));
+        gpu->limits = (struct pl_gpu_limits) {
+            .thread_safe = false,
+            .callbacks = true,
+            .max_buf_size = max_buf,
+            .max_ubo_size = max_ubo,
+            .max_ssbo_size = max_buf,
+            .max_vbo_size = max_buf,
+            .max_mapped_size = max_buf,
+            .host_cached = true,
+            .max_mapped_vram = max_buf,
+            .max_tex_1d_dim = 16384,
+            .max_tex_2d_dim = 16384,
+            .max_tex_3d_dim = 2048,
+            .blittable_1d_3d = false,
+            .buf_transfer = true,
+            .align_tex_xfer_pitch = 1,
+            .align_tex_xfer_offset = 16,
+            .max_variable_comps = 0,
+            .max_constants = 0,
+            .array_size_constants = false,
+            .max_pushc_size = 4096,
+            .align_vertex_stride = 1,
+            .max_dispatch = { 65535, 65535, 65535 },
+            .fragment_queues = 1,
+            .compute_queues = 1,
+        };
+
+        gpu->export_caps.tex = PL_HANDLE_MTL_TEX;
+        gpu->import_caps.tex = PL_HANDLE_MTL_TEX | PL_HANDLE_IOSURFACE;
+
+        mtl_setup_formats(gpu);
+
+        const char *name = dev.name ? [dev.name UTF8String] : "unknown";
+        PL_INFO(gpu, "Metal GPU device: %s", name);
+        return pl_gpu_finalize(gpu);
+
+error:
+        mtl_gpu_destroy(gpu);
+        return NULL;
+    }
+}

@@ -1,0 +1,860 @@
+/*
+ * This file is part of libplacebo.
+ *
+ * libplacebo is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * libplacebo is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/* Metal GPU backend — textures + buffers.
+ * Synchronization is generation based: work is batched into a single pending
+ * command buffer and each resource records the generation of its last GPU
+ * touch. CPU access waits on the shared event before touching a resource.
+ * MRC (no -fobjc-arc): objects are explicitly retained/released.
+ */
+
+#import <Metal/Metal.h>
+
+#include <IOSurface/IOSurfaceRef.h>
+
+#include "gpu.h"
+
+static MTLRegion mtl_region(pl_rect3d rc, int dims)
+{
+    MTLRegion region;
+    region.origin = MTLOriginMake((NSUInteger) rc.x0,
+                                  dims >= 2 ? (NSUInteger) rc.y0 : 0,
+                                  dims >= 3 ? (NSUInteger) rc.z0 : 0);
+    region.size = MTLSizeMake((NSUInteger) pl_rect_w(rc),
+                              dims >= 2 ? (NSUInteger) pl_rect_h(rc) : 1,
+                              dims >= 3 ? (NSUInteger) pl_rect_d(rc) : 1);
+    return region;
+}
+
+static bool wait_resource(pl_gpu gpu, uint64_t *last_gen)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    if (*last_gen && !metal_wait_gen(p, *last_gen, UINT64_MAX))
+        return false;
+    *last_gen = 0;
+    return true;
+}
+
+// ------------------------------------------------------ upload staging pool
+//
+// CPU uploads are copied synchronously into shared MTLBuffers and then blitted
+// into the texture on the GPU. Staging buffers are retained by the pool and
+// reused once their last GPU generation has completed (checked via the shared
+// event, never by waiting on the CPU), so no per-upload completion callback is
+// needed.
+
+#define MTL_STAGE_ALIGNMENT 256
+#define MTL_STAGE_POOL_MAX  6
+
+static bool stage_entry_done(struct pl_gpu_metal *p,
+                             const struct mtl_stage_buf *sb)
+{
+    if (!sb->last_gen)
+        return true;
+    if (sb->last_gen == p->current_gen)
+        return false;
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+    return ev && ev.signaledValue >= sb->last_gen;
+}
+
+void mtl_stage_pool_destroy(struct pl_gpu_metal *p)
+{
+    for (size_t i = 0; i < p->num_stage_bufs; i++) {
+        if (p->stage_bufs[i].buf)
+            [(__bridge id<MTLBuffer>) p->stage_bufs[i].buf release];
+    }
+    pl_free(p->stage_bufs);
+    p->stage_bufs = NULL;
+    p->num_stage_bufs = p->cap_stage_bufs = 0;
+}
+
+// Reserve `size` bytes in a staging buffer usable by the current pending
+// command buffer. Returns the buffer (borrowed from the pool) and its offset.
+static id<MTLBuffer> stage_buf_alloc(pl_gpu gpu, size_t size, size_t *offset)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    size_t aligned = PL_ALIGN2(PL_MAX(size, (size_t) 1), MTL_STAGE_ALIGNMENT);
+
+    // Append to a buffer already in use by the current pending command buffer.
+    for (size_t i = 0; i < p->num_stage_bufs; i++) {
+        struct mtl_stage_buf *sb = &p->stage_bufs[i];
+        if (!sb->buf || sb->last_gen != p->current_gen)
+            continue;
+        size_t off = PL_ALIGN2(sb->used, MTL_STAGE_ALIGNMENT);
+        if (off <= sb->capacity && aligned <= sb->capacity - off) {
+            sb->used = off + aligned;
+            *offset = off;
+            return (__bridge id<MTLBuffer>) sb->buf;
+        }
+    }
+
+    // Reuse a completed buffer with enough capacity (prefer the smallest
+    // match so small uploads don't pin a huge buffer).
+    struct mtl_stage_buf *best = NULL;
+    struct mtl_stage_buf *reclaim = NULL;
+    for (size_t i = 0; i < p->num_stage_bufs; i++) {
+        struct mtl_stage_buf *sb = &p->stage_bufs[i];
+        if (!sb->buf)
+            continue;
+        if (!stage_entry_done(p, sb)) {
+            if (!reclaim && sb->last_gen != p->current_gen)
+                reclaim = sb;
+            continue;
+        }
+        if (sb->capacity >= aligned) {
+            if (!best || sb->capacity < best->capacity)
+                best = sb;
+        } else if (!reclaim) {
+            reclaim = sb; // completed but too small: replace/grow
+        }
+    }
+    if (best) {
+        best->used = aligned;
+        best->last_gen = p->current_gen;
+        *offset = 0;
+        return (__bridge id<MTLBuffer>) best->buf;
+    }
+
+    // Pick an empty slot, or recycle an older generation's buffer. A buffer
+    // still referenced by an in-flight command buffer may be released here:
+    // Metal retains resources used by encoded/blitted command buffers.
+    if (!reclaim) {
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            if (!p->stage_bufs[i].buf) {
+                reclaim = &p->stage_bufs[i];
+                break;
+            }
+        }
+    }
+    if (!reclaim && p->num_stage_bufs >= MTL_STAGE_POOL_MAX) {
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            if (p->stage_bufs[i].buf &&
+                p->stage_bufs[i].last_gen != p->current_gen)
+            {
+                reclaim = &p->stage_bufs[i];
+                break;
+            }
+        }
+    }
+    if (!reclaim) {
+        if (p->num_stage_bufs == p->cap_stage_bufs) {
+            size_t newcap = p->cap_stage_bufs ? p->cap_stage_bufs * 2 : 4;
+            p->stage_bufs = pl_realloc(NULL, p->stage_bufs,
+                                       newcap * sizeof(*p->stage_bufs));
+            p->cap_stage_bufs = newcap;
+        }
+        reclaim = &p->stage_bufs[p->num_stage_bufs++];
+        *reclaim = (struct mtl_stage_buf) {0};
+    }
+
+    // Overprovision new staging buffers so subsequent planes/rows in the same
+    // batch append to the same buffer instead of allocating one per plane.
+    size_t doubled = aligned <= SIZE_MAX / 2 ? aligned * 2 : aligned;
+    size_t newcap = PL_MAX(doubled, (size_t) (64 << 10));
+    id<MTLBuffer> buf = [mtl_device(gpu)
+        newBufferWithLength:newcap
+                    options:MTLResourceStorageModeShared];
+    if (!buf) {
+        PL_ERR(gpu, "Metal: failed allocating %zu-byte upload staging buffer",
+               newcap);
+        return nil;
+    }
+    if (reclaim->buf)
+        [(__bridge id<MTLBuffer>) reclaim->buf release];
+    reclaim->buf = (__bridge void *) buf; // +1 from newBuffer
+    reclaim->capacity = newcap;
+    reclaim->used = aligned;
+    reclaim->last_gen = p->current_gen;
+    *offset = 0;
+    return buf;
+}
+
+// ---------------------------------------------------------------- buffers
+
+pl_buf mtl_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
+{
+    struct pl_buf_t *buf = pl_zalloc_obj(NULL, buf, struct pl_buf_metal);
+    buf->params = *params;
+    buf->params.initial_data = NULL;
+    struct pl_buf_metal *bp = PL_PRIV(buf);
+
+    size_t size = PL_ALIGN2(PL_MAX(params->size, (size_t) 1), 4);
+    MTLResourceOptions opts = MTLResourceStorageModeShared;
+    if (!params->host_readable && !params->host_mapped)
+        opts |= MTLResourceCPUCacheModeWriteCombined;
+
+    @autoreleasepool {
+        id<MTLDevice> dev = mtl_device(gpu);
+        id<MTLBuffer> mbuf = [dev newBufferWithLength:size options:opts];
+        if (!mbuf) {
+            PL_ERR(gpu, "Metal: newBuffer(length %zu) failed", size);
+            pl_free((void *) buf);
+            return NULL;
+        }
+        bp->buf = (__bridge void *) mbuf; // owns +1 from newBuffer
+
+        if (params->initial_data) {
+            void *dst = mbuf.contents;
+            if (!dst) {
+                [(__bridge id<MTLBuffer>) bp->buf release];
+                pl_free((void *) buf);
+                return NULL;
+            }
+            memcpy(dst, params->initial_data, params->size);
+        }
+
+        if (params->host_mapped)
+            buf->data = mbuf.contents;
+    }
+
+    return buf;
+}
+
+void mtl_buf_destroy(pl_gpu gpu, pl_buf buf)
+{
+    (void) gpu;
+    struct pl_buf_metal *bp = PL_PRIV(buf);
+    // Metal command buffers retain referenced resources until completion, so
+    // there is no need to block the CPU waiting for prior GPU use here.
+    if (bp->buf)
+        [(__bridge id<MTLBuffer>) bp->buf release];
+    pl_free((void *) buf);
+}
+
+void mtl_buf_write(pl_gpu gpu, pl_buf buf, size_t offset,
+                   const void *data, size_t size)
+{
+    mtl_drain_callbacks(gpu);
+    struct pl_buf_metal *bp = PL_PRIV(buf);
+    bool ok = wait_resource(gpu, &bp->last_gen);
+    mtl_drain_callbacks(gpu);
+    if (!ok)
+        return;
+    if (!bp->buf)
+        return;
+    uint8_t *dst = (uint8_t *) ((__bridge id<MTLBuffer>) bp->buf).contents;
+    if (dst)
+        memcpy(dst + offset, data, size);
+}
+
+bool mtl_buf_read(pl_gpu gpu, pl_buf buf, size_t offset,
+                  void *dest, size_t size)
+{
+    mtl_drain_callbacks(gpu);
+    struct pl_buf_metal *bp = PL_PRIV(buf);
+    bool ok = wait_resource(gpu, &bp->last_gen);
+    mtl_drain_callbacks(gpu);
+    if (!ok)
+        return false;
+    if (!bp->buf)
+        return false;
+    const uint8_t *src = (const uint8_t *) ((__bridge id<MTLBuffer>) bp->buf).contents;
+    if (!src)
+        return false;
+    memcpy(dest, src + offset, size);
+    return true;
+}
+
+void mtl_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset,
+                  pl_buf src, size_t src_offset, size_t size)
+{
+    mtl_drain_callbacks(gpu);
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    struct pl_buf_metal *sp = PL_PRIV(src);
+    struct pl_buf_metal *dp = PL_PRIV(dst);
+    if (size == 0)
+        return;
+    if (!sp->buf || !dp->buf || !p->pending_cb) {
+        PL_ERR(gpu, "Metal: buffer copy without resources/command buffer");
+        mtl_mark_failed(p);
+        return;
+    }
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) p->pending_cb;
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) {
+            PL_ERR(gpu, "Metal: failed creating blit encoder for buffer copy");
+            mtl_mark_failed(p);
+            return;
+        }
+        [blit copyFromBuffer:(__bridge id<MTLBuffer>) sp->buf
+                sourceOffset:(NSUInteger) src_offset
+                    toBuffer:(__bridge id<MTLBuffer>) dp->buf
+           destinationOffset:(NSUInteger) dst_offset
+                        size:(NSUInteger) size];
+        [blit endEncoding];
+        p->pending_work = true;
+        metal_stamp_buf(p, src);
+        metal_stamp_buf(p, dst);
+    }
+}
+
+bool mtl_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
+{
+    mtl_drain_callbacks(gpu);
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    struct pl_buf_metal *bp = PL_PRIV(buf);
+    bool done = metal_wait_gen(p, bp->last_gen, timeout);
+    mtl_drain_callbacks(gpu);
+    return !done;
+}
+
+// --------------------------------------------------------------- textures
+
+pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
+{
+    struct pl_tex_t *tex = pl_zalloc_obj(NULL, tex, struct pl_tex_metal);
+    tex->params = *params;
+    tex->params.initial_data = NULL;
+    tex->sampler_type = PL_SAMPLER_NORMAL;
+    struct pl_tex_metal *tp = PL_PRIV(tex);
+
+    @autoreleasepool {
+        if (params->import_handle == PL_HANDLE_MTL_TEX) {
+            id<MTLTexture> mtex = (__bridge id<MTLTexture>) params->shared_mem.handle.handle;
+            if (!mtex) {
+                PL_ERR(gpu, "Metal: missing MTLTexture handle for import");
+                goto error;
+            }
+            if (mtex.pixelFormat != mtl_fmt(params->format)) {
+                PL_ERR(gpu, "Metal: imported MTLTexture pixel format (%lu) does "
+                       "not match pl_fmt '%s' (%lu)",
+                       (unsigned long) mtex.pixelFormat, params->format->name,
+                       (unsigned long) mtl_fmt(params->format));
+                goto error;
+            }
+            if (mtex.sampleCount != 1) {
+                PL_ERR(gpu, "Metal: cannot import multisampled MTLTexture");
+                goto error;
+            }
+            if ((NSUInteger) params->w > mtex.width ||
+                (params->h && (NSUInteger) params->h > mtex.height) ||
+                (params->d && (NSUInteger) params->d > mtex.depth))
+            {
+                PL_ERR(gpu, "Metal: imported MTLTexture is smaller than requested");
+                goto error;
+            }
+
+            MTLTextureUsage usage = mtex.usage;
+            if (params->sampleable && !(usage & MTLTextureUsageShaderRead)) {
+                PL_ERR(gpu, "Metal: imported texture is not readable by shaders");
+                goto error;
+            }
+            if (params->renderable && !(usage & MTLTextureUsageRenderTarget)) {
+                PL_ERR(gpu, "Metal: imported texture is not a render target");
+                goto error;
+            }
+            if (params->storable &&
+                (!(usage & MTLTextureUsageShaderRead) ||
+                 !(usage & MTLTextureUsageShaderWrite)))
+            {
+                PL_ERR(gpu, "Metal: imported texture is not writable by shaders");
+                goto error;
+            }
+            if (params->blit_src && !(usage & MTLTextureUsageShaderRead)) {
+                PL_ERR(gpu, "Metal: imported texture cannot be blitted from");
+                goto error;
+            }
+            if (params->blit_dst && !(usage & MTLTextureUsageRenderTarget)) {
+                PL_ERR(gpu, "Metal: imported texture cannot be blitted to");
+                goto error;
+            }
+            if (params->host_writable || params->host_readable) {
+                if (mtex.storageMode != MTLStorageModeShared) {
+                    PL_ERR(gpu, "Metal: imported texture is not CPU accessible");
+                    goto error;
+                }
+            }
+
+            if (params->blit_src)
+                tex->params.sampleable = true;
+            if (params->blit_dst)
+                tex->params.renderable = true;
+
+            [mtex retain];
+            tp->tex = (__bridge void *) mtex;
+            tex->shared_mem = params->shared_mem;
+            return tex;
+        }
+
+        if (params->import_handle == PL_HANDLE_IOSURFACE) {
+            IOSurfaceRef io = (IOSurfaceRef) params->shared_mem.handle.handle;
+            if (!io) {
+                PL_ERR(gpu, "Metal: missing IOSurface handle for import");
+                goto error;
+            }
+            if (pl_tex_params_dimension(*params) != 2) {
+                PL_ERR(gpu, "Metal: IOSurface import only supports 2D textures");
+                goto error;
+            }
+
+            MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+            desc.pixelFormat = mtl_fmt(params->format);
+            desc.width = (NSUInteger) params->w;
+            desc.height = (NSUInteger) PL_DEF(params->h, 1);
+            desc.depth = 1;
+            desc.mipmapLevelCount = 1;
+            desc.sampleCount = 1;
+            desc.textureType = MTLTextureType2D;
+            desc.storageMode = MTLStorageModeShared;
+            desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                         MTLTextureUsageRenderTarget;
+            id<MTLTexture> mtex = [mtl_device(gpu)
+                newTextureWithDescriptor:desc
+                               iosurface:io
+                                   plane:(NSUInteger) params->shared_mem.plane];
+            [desc release];
+            if (!mtex) {
+                PL_ERR(gpu, "Metal: failed creating texture from IOSurface");
+                goto error;
+            }
+            if (params->blit_src)
+                tex->params.sampleable = true;
+            if (params->blit_dst)
+                tex->params.renderable = true;
+            tp->tex = (__bridge void *) mtex;
+            tex->shared_mem = params->shared_mem;
+            return tex;
+        }
+
+        int dims = pl_tex_params_dimension(*params);
+        if (dims < 1 || dims > 3) {
+            PL_ERR(gpu, "Metal: invalid texture dimension");
+            goto error;
+        }
+
+        MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+        desc.pixelFormat = mtl_fmt(params->format);
+        desc.width = (NSUInteger) params->w;
+        desc.height = (NSUInteger) PL_MAX(params->h, 1);
+        desc.depth = dims == 3 ? (NSUInteger) params->d : 1;
+        desc.mipmapLevelCount = 1;
+        desc.sampleCount = 1;
+        // 1D textures are stored as 2D height=1 to match SPIRV-Cross's
+        // MSL_TEXTURE_1D_AS_2D shader code.
+        desc.textureType = dims == 3 ? MTLTextureType3D : MTLTextureType2D;
+
+        // Host-writable-only textures (e.g. video frames) use private storage
+        // and are fed by GPU blits from staging buffers, avoiding the slow
+        // AGX CPU-facing texture compression path. Textures that need CPU
+        // readback, export, or initial data stay shared-storage.
+        bool shared = params->host_readable || params->export_handle ||
+                      params->initial_data;
+        desc.storageMode = shared ? MTLStorageModeShared : MTLStorageModePrivate;
+
+        // Clear, scaled/flipped/converting blits use a render pass or shader.
+        tex->params.sampleable |= params->blit_src;
+        tex->params.renderable |= params->blit_dst;
+
+        MTLTextureUsage usage = 0;
+        if (tex->params.sampleable)
+            usage |= MTLTextureUsageShaderRead;
+        if (params->storable)
+            usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        if (tex->params.renderable)
+            usage |= MTLTextureUsageRenderTarget;
+        if (!usage)
+            usage = MTLTextureUsageShaderRead; // export-only texture
+        desc.usage = usage;
+
+        id<MTLTexture> mtex = [mtl_device(gpu) newTextureWithDescriptor:desc];
+        [desc release];
+        if (!mtex) {
+            PL_ERR(gpu, "Metal: failed creating texture (%dx%dx%d, fmt %s)",
+                   params->w, params->h, params->d, params->format->name);
+            goto error;
+        }
+        tp->tex = (__bridge void *) mtex; // owns +1 from newTexture
+
+        if (params->export_handle == PL_HANDLE_MTL_TEX) {
+            [mtex retain]; // extra retain for the exported handle
+            tex->shared_mem = (struct pl_shared_mem) {
+                .handle = { .handle = (void *) tp->tex },
+                .size = (size_t) params->w * PL_DEF(params->h, 1) *
+                        PL_DEF(params->d, 1) * params->format->texel_size,
+            };
+        }
+
+        if (params->initial_data) {
+            pl_rect3d rc = { 0, 0, 0, params->w, PL_DEF(params->h, 1),
+                             PL_DEF(params->d, 1) };
+            size_t row_pitch = (size_t) params->w * params->format->texel_size;
+            struct pl_tex_transfer_params ul = {
+                .tex = tex,
+                .ptr = (void *) params->initial_data,
+                .rc = rc,
+                .row_pitch = row_pitch,
+                .depth_pitch = row_pitch * PL_DEF(params->h, 1),
+            };
+            if (!mtl_tex_upload(gpu, &ul))
+                goto error;
+        }
+        return tex;
+    }
+
+error:
+    mtl_tex_destroy(gpu, tex);
+    return NULL;
+}
+
+void mtl_tex_destroy(pl_gpu gpu, pl_tex tex)
+{
+    (void) gpu;
+    struct pl_tex_metal *tp = PL_PRIV(tex);
+    // Metal command buffers retain referenced resources until completion, so
+    // release immediately instead of blocking on the last GPU generation.
+    if (tp->tex) {
+        [(__bridge id<MTLTexture>) tp->tex release];
+        if (tex->params.export_handle == PL_HANDLE_MTL_TEX)
+            [(__bridge id<MTLTexture>) tp->tex release];
+    }
+    pl_free((void *) tex);
+}
+
+void mtl_tex_invalidate(pl_gpu gpu, pl_tex tex)
+{
+    // Shared/private textures don't need explicit invalidation; overwritten
+    // by clears/passes. No-op.
+    (void) gpu;
+    (void) tex;
+}
+
+static void xfer_pitches(pl_tex tex, const struct pl_tex_transfer_params *params,
+                         int dims, size_t *row_pitch, size_t *depth_pitch)
+{
+    size_t texel = tex->params.format->texel_size;
+    pl_rect3d rc = params->rc;
+    *row_pitch = params->row_pitch ? params->row_pitch
+                                   : (size_t) pl_rect_w(rc) * texel;
+    if (dims >= 2) {
+        *depth_pitch = params->depth_pitch ? params->depth_pitch
+                                           : (size_t) pl_rect_h(rc) * *row_pitch;
+    } else {
+        *depth_pitch = *row_pitch;
+    }
+}
+
+bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
+{
+    mtl_drain_callbacks(gpu);
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    pl_tex tex = params->tex;
+    struct pl_tex_metal *tp = PL_PRIV(tex);
+    bool ok = false;
+
+    @autoreleasepool {
+        id<MTLTexture> mtex = (__bridge id<MTLTexture>) tp->tex;
+        if (!mtex)
+            return false;
+        if (!p->pending_cb) {
+            PL_ERR(gpu, "Metal: texture upload without command buffer");
+            return false;
+        }
+
+        int dims = pl_tex_params_dimension(tex->params);
+        pl_rect3d rc = params->rc;
+        MTLRegion region = mtl_region(rc, dims);
+        size_t row_pitch, depth_pitch;
+        xfer_pitches(tex, params, dims, &row_pitch, &depth_pitch);
+
+        NSUInteger width = (NSUInteger) pl_rect_w(rc);
+        NSUInteger height = dims >= 2 ? (NSUInteger) pl_rect_h(rc) : 1;
+        NSUInteger depth = dims >= 3 ? (NSUInteger) pl_rect_d(rc) : 1;
+        NSUInteger row_bytes = width * tex->params.format->texel_size;
+
+        id<MTLBuffer> src_buf = nil;
+        NSUInteger src_offset = 0;
+        NSUInteger src_row_pitch = 0;
+        NSUInteger src_depth_pitch = 0;
+
+        if (params->buf) {
+            // Buffer source: blit directly from the pl_buf's MTLBuffer, with
+            // no CPU copy. Queue ordering makes prior GPU writes visible and
+            // stamping keeps the source buffer alive until completion.
+            struct pl_buf_metal *bp = PL_PRIV(params->buf);
+            src_buf = (__bridge id<MTLBuffer>) bp->buf;
+            if (!src_buf)
+                return false;
+            src_offset = (NSUInteger) params->buf_offset;
+            src_row_pitch = (NSUInteger) row_pitch;
+            src_depth_pitch = (NSUInteger) depth_pitch;
+        } else {
+            // Host pointer source: copy into a shared staging buffer, using a
+            // 256-byte aligned row pitch for the GPU blit source layout.
+            const uint8_t *src = (const uint8_t *) params->ptr;
+            if (!src)
+                return false;
+            size_t dst_row_pitch = PL_ALIGN2((size_t) row_bytes,
+                                             MTL_STAGE_ALIGNMENT);
+            size_t dst_depth_pitch = dst_row_pitch * height;
+            size_t total = dst_depth_pitch * depth;
+            size_t stage_off = 0;
+            src_buf = stage_buf_alloc(gpu, total, &stage_off);
+            if (!src_buf)
+                return false;
+            uint8_t *dst = (uint8_t *) src_buf.contents + stage_off;
+            if (!dst)
+                return false;
+            for (NSUInteger z = 0; z < depth; z++) {
+                for (NSUInteger y = 0; y < height; y++) {
+                    memcpy(dst + z * dst_depth_pitch + y * dst_row_pitch,
+                           src + z * depth_pitch + y * row_pitch,
+                           row_bytes);
+                }
+            }
+            src_offset = (NSUInteger) stage_off;
+            src_row_pitch = (NSUInteger) dst_row_pitch;
+            src_depth_pitch = (NSUInteger) dst_depth_pitch;
+        }
+
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) p->pending_cb;
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) {
+            PL_ERR(gpu, "Metal: failed creating blit encoder for texture upload");
+            return false;
+        }
+        [blit copyFromBuffer:src_buf
+                sourceOffset:src_offset
+           sourceBytesPerRow:src_row_pitch
+         sourceBytesPerImage:src_depth_pitch
+                  sourceSize:MTLSizeMake(width, height, depth)
+                   toTexture:mtex
+            destinationSlice:0
+            destinationLevel:0
+           destinationOrigin:region.origin];
+        [blit endEncoding];
+        p->pending_work = true;
+
+        // The blit is ordered after any earlier commands on the queue, so no
+        // host wait is required; stamping forces later CPU access/destruction
+        // to synchronize with this command buffer.
+        metal_stamp_tex(p, tex);
+        if (params->buf)
+            metal_stamp_buf(p, params->buf);
+        mtl_timer_begin(gpu, params->timer);
+        ok = true;
+
+        if (params->callback) {
+            if (params->buf) {
+                // The source host-shared MTLBuffer may be reused as soon as
+                // the callback frees it; defer until GPU completion.
+                mtl_callback_add(gpu, params->callback, params->priv);
+            } else {
+                // Host-pointer uploads copied into staging synchronously, so
+                // the source memory is no longer needed.
+                params->callback(params->priv);
+            }
+        }
+    }
+
+    return ok;
+}
+
+bool mtl_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params)
+{
+    mtl_drain_callbacks(gpu);
+    pl_tex tex = params->tex;
+    struct pl_tex_metal *tp = PL_PRIV(tex);
+    bool ok = false;
+
+    @autoreleasepool {
+        id<MTLTexture> mtex = (__bridge id<MTLTexture>) tp->tex;
+        if (!mtex)
+            return false;
+
+        // Blocking readback must also synchronize with pending work that may
+        // have written this shared texture through an imported/exported alias
+        // (whose generation lives on another pl_tex object).
+        struct pl_gpu_metal *p = PL_PRIV(gpu);
+        uint64_t wait_gen = p->pending_work ? p->current_gen
+                           : p->current_gen > 0 ? p->current_gen - 1 : 0;
+        if (!metal_wait_gen(p, wait_gen, UINT64_MAX))
+            return false;
+        if (!wait_resource(gpu, &tp->last_gen))
+            return false;
+        mtl_drain_callbacks(gpu);
+
+        uint8_t *dst;
+        if (params->buf) {
+            struct pl_buf_metal *bp = PL_PRIV(params->buf);
+            if (!wait_resource(gpu, &bp->last_gen))
+                return false;
+            id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>) bp->buf;
+            if (!mbuf)
+                return false;
+            void *contents = mbuf.contents;
+            if (!contents)
+                return false;
+            dst = (uint8_t *) contents + params->buf_offset;
+        } else {
+            dst = (uint8_t *) params->ptr;
+        }
+        if (!dst)
+            return false;
+
+        int dims = pl_tex_params_dimension(tex->params);
+        pl_rect3d rc = params->rc;
+        MTLRegion region = mtl_region(rc, dims);
+        size_t row_pitch, depth_pitch;
+        xfer_pitches(tex, params, dims, &row_pitch, &depth_pitch);
+
+        if (dims <= 2) {
+            [mtex getBytes:dst
+               bytesPerRow:row_pitch
+                fromRegion:region
+               mipmapLevel:0];
+        } else {
+            [mtex getBytes:dst
+               bytesPerRow:row_pitch
+             bytesPerImage:depth_pitch
+                fromRegion:region
+               mipmapLevel:0
+                     slice:0];
+        }
+        ok = true;
+
+        if (params->callback)
+            params->callback(params->priv);
+    }
+
+    return ok;
+}
+
+void mtl_tex_clear_ex(pl_gpu gpu, pl_tex tex, const union pl_clear_color color)
+{
+    mtl_drain_callbacks(gpu);
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    struct pl_tex_metal *tp = PL_PRIV(tex);
+
+    @autoreleasepool {
+        id<MTLTexture> mtex = (__bridge id<MTLTexture>) tp->tex;
+        if (!mtex)
+            return;
+        if (!p->pending_cb) {
+            PL_ERR(gpu, "Metal: clear without command buffer");
+            mtl_mark_failed(p);
+            return;
+        }
+
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[0];
+        ca.texture = mtex;
+        ca.loadAction = MTLLoadActionClear;
+        ca.storeAction = MTLStoreActionStore;
+
+        enum pl_fmt_type type = tex->params.format->type;
+        if (type == PL_FMT_UINT) {
+            ca.clearColor = MTLClearColorMake(color.u[0], color.u[1],
+                                              color.u[2], color.u[3]);
+        } else if (type == PL_FMT_SINT) {
+            ca.clearColor = MTLClearColorMake((double) color.i[0],
+                                              (double) color.i[1],
+                                              (double) color.i[2],
+                                              (double) color.i[3]);
+        } else {
+            ca.clearColor = MTLClearColorMake(color.f[0], color.f[1],
+                                              color.f[2], color.f[3]);
+        }
+
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) p->pending_cb;
+        id<MTLRenderCommandEncoder> enc =
+            [cb renderCommandEncoderWithDescriptor:rpd];
+        if (!enc) {
+            PL_ERR(gpu, "Metal: failed creating render encoder for clear");
+            mtl_mark_failed(p);
+            return;
+        }
+        [enc endEncoding];
+        p->pending_work = true;
+        metal_stamp_tex(p, tex);
+    }
+}
+
+void mtl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
+{
+    mtl_drain_callbacks(gpu);
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    pl_tex src = params->src;
+    pl_tex dst = params->dst;
+    struct pl_tex_metal *sp = PL_PRIV(src);
+    struct pl_tex_metal *dp = PL_PRIV(dst);
+
+    @autoreleasepool {
+        id<MTLTexture> s = (__bridge id<MTLTexture>) sp->tex;
+        id<MTLTexture> d = (__bridge id<MTLTexture>) dp->tex;
+        if (!s || !d || !p->pending_cb) {
+            PL_ERR(gpu, "Metal: blit without valid textures/command buffer");
+            mtl_mark_failed(p);
+            return;
+        }
+
+        pl_rect3d src_rc = params->src_rc, dst_rc = params->dst_rc;
+        bool needs_shader = src->params.format != dst->params.format ||
+                            pl_rect_w(src_rc) != pl_rect_w(dst_rc) ||
+                            pl_rect_h(src_rc) != pl_rect_h(dst_rc) ||
+                            pl_rect_d(src_rc) != pl_rect_d(dst_rc);
+        if (needs_shader) {
+            if (!pl_tex_blit_compute(gpu, params))
+                pl_tex_blit_raster(gpu, params);
+            p->pending_work = true;
+            return;
+        }
+
+        // Equal signed extents: any flip is shared by both sides and cancels
+        // out, so a direct normalized blit copy is correct.
+        pl_rect3d_normalize(&src_rc);
+        pl_rect3d_normalize(&dst_rc);
+
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) p->pending_cb;
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) {
+            PL_ERR(gpu, "Metal: failed creating blit encoder for texture blit");
+            mtl_mark_failed(p);
+            return;
+        }
+        [blit copyFromTexture:s
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake((NSUInteger) src_rc.x0,
+                                            (NSUInteger) src_rc.y0,
+                                            (NSUInteger) src_rc.z0)
+                   sourceSize:MTLSizeMake((NSUInteger) pl_rect_w(src_rc),
+                                          (NSUInteger) pl_rect_h(src_rc),
+                                          (NSUInteger) pl_rect_d(src_rc))
+                    toTexture:d
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake((NSUInteger) dst_rc.x0,
+                                            (NSUInteger) dst_rc.y0,
+                                            (NSUInteger) dst_rc.z0)];
+        [blit endEncoding];
+        p->pending_work = true;
+        metal_stamp_tex(p, src);
+        metal_stamp_tex(p, dst);
+    }
+}
+
+bool mtl_tex_poll(pl_gpu gpu, pl_tex tex, uint64_t timeout)
+{
+    mtl_drain_callbacks(gpu);
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    struct pl_tex_metal *tp = PL_PRIV(tex);
+    bool done = metal_wait_gen(p, tp->last_gen, timeout);
+    mtl_drain_callbacks(gpu);
+    return !done;
+}

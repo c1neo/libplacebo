@@ -41,12 +41,13 @@ Expert-level functionality is packed into easy-to-use functions like
 
 ### Hardware requirements
 
-libplacebo currently supports Vulkan (including MoltenVK), OpenGL, and
-Direct3D 11. It currently has the following minimum hardware requirements:
+libplacebo currently supports Vulkan (including MoltenVK), OpenGL, Direct3D
+11, and Metal. It currently has the following minimum hardware requirements:
 
 - **Vulkan**: Core version 1.2
 - **OpenGL**: GLSL version >= 130 (GL >= 3.0, GL ES >= 3.0)
 - **Direct3D**: Feature level >= 9_1
+- **Metal**: Apple7+ GPU (macOS 14+, Apple Silicon)
 
 For more documentation, including an introduction to the API, see [the project
 website](https://libplacebo.org).
@@ -137,6 +138,7 @@ and even the GPU in general.
 - `vulkan.h`: GPU API implementation based on Vulkan.
 - `opengl.h`: GPU API implementation based on OpenGL.
 - `d3d11.h`: GPU API implementation based on Direct3D 11.
+- `metal.h`: GPU API implementation based on Metal.
 - `dummy.h`: Dummy GPI API (interfaces with CPU only, no shader support)
 
 As part of the public API, libplacebo exports a middle-level abstraction for
@@ -286,6 +288,9 @@ A full list of optional dependencies each feature requires:
 
 - **glslang**: `glslang` + its related libraries (e.g. `libSPIRV.so`)
 - **lcms**: `liblcms2`
+- **metal**: Apple `Metal`, `Foundation`, `QuartzCore`, `CoreGraphics` (and
+  `MetalFX` for the optional spatial upscaler), `SPIRV-Cross` (*), plus a
+  SPIR-V compiler (`shaderc` or `glslang`)
 - **libdovi**: `libdovi`
 - **opengl**: `glad2` (*)
 - **shaderc**: `libshaderc`

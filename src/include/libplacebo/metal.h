@@ -1,0 +1,73 @@
+/*
+ * This file is part of libplacebo.
+ *
+ * libplacebo is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * libplacebo is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef LIBPLACEBO_METAL_H_
+#define LIBPLACEBO_METAL_H_
+
+#include <libplacebo/gpu.h>
+#include <libplacebo/swapchain.h>
+
+PL_API_BEGIN
+
+// Native Metal backend (macOS 14+, Apple7+ GPUs).
+// Objective-C objects are passed across this C API as opaque `void *`
+// (bridged from `id<MTL...>` / `CAMetalLayer *`) and retained by the backend.
+
+typedef const struct pl_metal_t {
+    pl_gpu gpu;
+    void *device;   // id<MTLDevice>       (+1 retained)
+    void *queue;    // id<MTLCommandQueue> (+1 retained)
+} *pl_metal;
+
+struct pl_metal_params {
+    // Existing id<MTLDevice> (bridged to void *), or NULL for the system default.
+    void *device;
+    // Existing id<MTLCommandQueue> owned by `device`, or NULL to create one.
+    void *queue;
+};
+
+#define pl_metal_params(...) (&(struct pl_metal_params) { __VA_ARGS__ })
+
+PL_API pl_metal pl_metal_create(pl_log log, const struct pl_metal_params *params);
+PL_API void pl_metal_destroy(pl_metal *metal);
+PL_API pl_metal pl_metal_get(pl_gpu gpu);
+
+struct pl_metal_swapchain_params {
+    // CAMetalLayer to present onto (bridged to void *). Required.
+    void *layer;
+    // Desired number of frames in flight (2..3 typical).
+    int swapchain_depth;
+    // Requested alpha depth (0 = opaque).
+    int alpha_bits;
+    // Requested color depth (0 = automatic).
+    int color_bits;
+    // Avoid 10-bit SDR formats when possible.
+    bool disable_10bit_sdr;
+};
+
+#define pl_metal_swapchain_params(...) \
+    (&(struct pl_metal_swapchain_params) { .swapchain_depth = 3, __VA_ARGS__ })
+
+PL_API pl_swapchain pl_metal_create_swapchain(pl_metal metal,
+    const struct pl_metal_swapchain_params *params);
+
+// Wrap an externally-owned MTLTexture (bridged to void *) as a renderable pl_tex.
+PL_API pl_tex pl_metal_wrap_tex(pl_metal metal, void *mtl_texture);
+
+PL_API_END
+
+#endif // LIBPLACEBO_METAL_H_

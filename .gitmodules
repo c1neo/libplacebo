@@ -16,3 +16,6 @@
 [submodule "3rdparty/fast_float"]
 	path = 3rdparty/fast_float
 	url = https://github.com/fastfloat/fast_float.git
+[submodule "3rdparty/spirv-cross"]
+	path = 3rdparty/spirv-cross
+	url = https://github.com/KhronosGroup/SPIRV-Cross.git

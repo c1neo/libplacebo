@@ -550,6 +550,37 @@ endif
 
 build_deps = [ libm, threads ]
 
+if host_machine.system() == 'darwin' and get_option('metal').allowed()
+  add_languages('objc', native: false, required: true)
+  # The backend uses manual retain/release, never ARC.
+  add_project_arguments('-fno-objc-arc', language: 'objc')
+  add_project_arguments(build_opts + c_opts, language: 'objc')
+
+  spirv_cross_lib = static_library('spirv-cross',
+    files(
+      '3rdparty/spirv-cross/spirv_cross.cpp',
+      '3rdparty/spirv-cross/spirv_parser.cpp',
+      '3rdparty/spirv-cross/spirv_cross_parsed_ir.cpp',
+      '3rdparty/spirv-cross/spirv_cfg.cpp',
+      '3rdparty/spirv-cross/spirv_cross_c.cpp',
+      '3rdparty/spirv-cross/spirv_glsl.cpp',
+      '3rdparty/spirv-cross/spirv_msl.cpp',
+      '3rdparty/spirv-cross/spirv_reflect.cpp',
+    ),
+    include_directories: include_directories('3rdparty/spirv-cross'),
+    cpp_args: [
+      '-w',
+      '-DSPIRV_CROSS_C_API_GLSL=1',
+      '-DSPIRV_CROSS_C_API_MSL=1',
+      '-DSPIRV_CROSS_C_API_REFLECT=1',
+    ],
+  )
+  spirv_cross_dep = declare_dependency(
+    link_with: spirv_cross_lib,
+    include_directories: include_directories('3rdparty/spirv-cross', is_system: true),
+  )
+endif
+
 subdir('tools')
 subdir('src')
 
