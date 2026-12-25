@@ -247,6 +247,11 @@ static void gl_sw_colorspace_hint(pl_swapchain sw, const struct pl_color_space *
         return;
     }
 
+    // Preserve legacy behavior for NULL reset: explicit sRGB.
+    const struct pl_color_space srgb = pl_color_space_srgb;
+    if (!csp)
+        csp = &srgb;
+
     EGLint colorspace;
     const int32_t *attribs = surface_attribs(csp->transfer, &colorspace);
 

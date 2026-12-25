@@ -60,14 +60,18 @@ void pl_swapchain_colorspace_hint(pl_swapchain sw, const struct pl_color_space *
     if (!impl->colorspace_hint)
         return;
 
-    struct pl_swapchain_colors fix = pl_color_space_srgb;
-    if (csp) {
-        fix = *csp;
-        // Ensure we have valid values set for all the fields
-        // Empty color request is for passthrough
-        if (fix.primaries != PL_COLOR_PRIM_UNKNOWN || fix.transfer != PL_COLOR_TRC_UNKNOWN)
-            pl_color_space_infer(&fix);
+    // Preserve reset identity: NULL means "reset to the swapchain's preferred
+    // colorspace", which backends may implement differently from explicit sRGB.
+    if (!csp) {
+        impl->colorspace_hint(sw, NULL);
+        return;
     }
+
+    struct pl_color_space fix = *csp;
+    // Ensure we have valid values set for all the fields
+    // Empty color request is for passthrough
+    if (fix.primaries != PL_COLOR_PRIM_UNKNOWN || fix.transfer != PL_COLOR_TRC_UNKNOWN)
+        pl_color_space_infer(&fix);
 
     impl->colorspace_hint(sw, &fix);
 }

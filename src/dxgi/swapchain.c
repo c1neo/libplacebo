@@ -353,6 +353,11 @@ cleanup:
 void pl_dxgi_sw_colorspace_hint(pl_swapchain sw,
                                 const struct pl_color_space *csp)
 {
+    // Preserve legacy behavior for NULL reset: explicit sRGB.
+    const struct pl_color_space srgb = pl_color_space_srgb;
+    if (!csp)
+        csp = &srgb;
+
     if (csp->transfer != PL_COLOR_TRC_UNKNOWN)
         update_swapchain_color_config(sw, csp, false);
 }

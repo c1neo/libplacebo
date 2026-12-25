@@ -7,9 +7,12 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
+
+#import <QuartzCore/CAEDRMetadata.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 
+#include <pthread.h>
 #include <unistd.h>
 
 #include "gpu_tests.h"
@@ -977,9 +980,385 @@ static void metal_present_feedback_swapchain_tests(pl_metal metal)
     printf("metal: swapchain present feedback lifecycle ok\n");
 }
 
+@interface MetalConfigTestLayer : CAMetalLayer {
+@public
+    NSUInteger pixel_format_sets;
+    NSUInteger colorspace_sets;
+    NSUInteger edr_metadata_sets;
+    NSUInteger wants_edr_sets;
+}
+@end
+
+@implementation MetalConfigTestLayer
+- (void)setPixelFormat:(MTLPixelFormat)pixelFormat
+{
+    pixel_format_sets++;
+    [super setPixelFormat:pixelFormat];
+}
+- (void)setColorspace:(CGColorSpaceRef)colorspace
+{
+    colorspace_sets++;
+    [super setColorspace:colorspace];
+}
+- (void)setEDRMetadata:(CAEDRMetadata *)EDRMetadata
+{
+    edr_metadata_sets++;
+    [super setEDRMetadata:EDRMetadata];
+}
+- (void)setWantsExtendedDynamicRangeContent:(BOOL)value
+{
+    wants_edr_sets++;
+    [super setWantsExtendedDynamicRangeContent:value];
+}
+@end
+
+static void require_layer_colorspace(CAMetalLayer *layer, CFStringRef expected)
+{
+    CGColorSpaceRef cs = layer.colorspace;
+    REQUIRE(cs != NULL);
+    CFStringRef name = CGColorSpaceGetName(cs);
+    REQUIRE(name != NULL);
+    REQUIRE(CFEqual(name, expected));
+}
+
+struct probe_thread_ctx {
+    bool ok;
+    struct pl_metal_display_info info;
+};
+
+static void *probe_thread_fn(void *priv)
+{
+    struct probe_thread_ctx *ctx = priv;
+    ctx->ok = pl_metal_probe_display(0, &ctx->info);
+    return NULL;
+}
+
+static struct mtl_sw_choose_params display_choose_defaults(void)
+{
+    return (struct mtl_sw_choose_params) {
+        .hint = NULL,
+        .allow_display_fallback = true,
+        .display_info = {0}, // both UNKNOWN
+        .layer_supports_edr = true,
+        .alpha_bits = 0,
+        .color_bits = 0,
+        .disable_10bit_sdr = false,
+        .has_bgr10 = true,
+        .has_rgba16f = true,
+    };
+}
+
+static void metal_display_caps_tests(void)
+{
+    // Reset detection matches the historical NULL/{0} hint semantics.
+    REQUIRE(mtl_sw_hint_is_reset(NULL));
+    struct pl_color_space zero = {0};
+    REQUIRE(mtl_sw_hint_is_reset(&zero));
+    REQUIRE(!mtl_sw_hint_is_reset(&pl_color_space_srgb));
+    struct pl_color_space partial = { .transfer = PL_COLOR_TRC_SRGB };
+    REQUIRE(!mtl_sw_hint_is_reset(&partial));
+
+    struct mtl_sw_choose_result r;
+
+    // Headless/no display: unknown capabilities fall back to SDR sRGB.
+    struct mtl_sw_choose_params params = display_choose_defaults();
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.pixel_format == MTLPixelFormatBGR10A2Unorm);
+    REQUIRE(r.cs_name == kCGColorSpaceSRGB);
+    REQUIRE(!r.edr);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_709);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+
+    // Incomplete probe (HDR unknown) must never auto-apply, even if wide-color
+    // is known; this matches an off-main-thread probe on an HDR display.
+    params.display_info = (struct pl_metal_display_info) {
+        .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+        .hdr = PL_METAL_DISPLAY_SUPPORT_UNKNOWN,
+    };
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.cs_name == kCGColorSpaceSRGB);
+    REQUIRE(!r.edr);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_709);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+
+    // Incomplete probe (wide unknown) also stays on safe SDR sRGB default.
+    params.display_info = (struct pl_metal_display_info) {
+        .wide_color = PL_METAL_DISPLAY_SUPPORT_UNKNOWN,
+        .hdr = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+    };
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.cs_name == kCGColorSpaceSRGB);
+    REQUIRE(!r.edr);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+
+    // Wide-color display: automatic default uses Display P3 SDR.
+    params.display_info = (struct pl_metal_display_info) {
+        .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+        .hdr = PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED,
+    };
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.pixel_format == MTLPixelFormatBGR10A2Unorm);
+    REQUIRE(r.cs_name == kCGColorSpaceDisplayP3);
+    REQUIRE(!r.edr);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_DISPLAY_P3);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+
+    // HDR/EDR-capable display: automatic default uses HDR10 PQ.
+    params.display_info = (struct pl_metal_display_info) {
+        .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+        .hdr = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+    };
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.pixel_format == MTLPixelFormatBGR10A2Unorm);
+    REQUIRE(r.cs_name == kCGColorSpaceITUR_2100_PQ);
+    REQUIRE(r.edr);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_2020);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_PQ);
+
+    // Same HDR display with alpha requested selects RGBA16Float + EDR.
+    params.alpha_bits = 8;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.pixel_format == MTLPixelFormatRGBA16Float);
+    REQUIRE(r.cs_name == kCGColorSpaceITUR_2100_PQ);
+    REQUIRE(r.edr);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_PQ);
+    params.alpha_bits = 0;
+
+    // HDR display but no layer EDR support: fall back to wide-color SDR.
+    params.layer_supports_edr = false;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(!r.edr);
+    REQUIRE(r.cs_name == kCGColorSpaceDisplayP3);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_DISPLAY_P3);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+
+    // HDR-only display with no layer EDR support: SDR sRGB.
+    params.display_info.wide_color = PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(!r.edr);
+    REQUIRE(r.cs_name == kCGColorSpaceSRGB);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_709);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+
+    // Explicit SDR hint is authoritative even on an HDR/wide-color display.
+    params = display_choose_defaults();
+    params.display_info = (struct pl_metal_display_info) {
+        .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+        .hdr = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+    };
+    params.allow_display_fallback = false;
+    params.hint = &pl_color_space_srgb;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.pixel_format == MTLPixelFormatBGR10A2Unorm);
+    REQUIRE(r.cs_name == kCGColorSpaceSRGB);
+    REQUIRE(!r.edr);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_709);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+
+    // Explicit SDR Display P3 hint stays SDR Display P3 on HDR display.
+    struct pl_color_space p3_sdr = {
+        .primaries = PL_COLOR_PRIM_DISPLAY_P3,
+        .transfer = PL_COLOR_TRC_SRGB,
+    };
+    params.hint = &p3_sdr;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.cs_name == kCGColorSpaceDisplayP3);
+    REQUIRE(!r.edr);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_DISPLAY_P3);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+
+    // Explicit HDR hint is authoritative on an unknown/SDR-only display.
+    params = display_choose_defaults();
+    params.allow_display_fallback = false;
+    params.hint = &pl_color_space_hdr10;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.pixel_format == MTLPixelFormatBGR10A2Unorm);
+    REQUIRE(r.cs_name == kCGColorSpaceITUR_2100_PQ);
+    REQUIRE(r.edr);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_2020);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_PQ);
+
+    // Explicit HDR metadata is preserved through the decision.
+    struct pl_color_space hdr10_meta = pl_color_space_hdr10;
+    hdr10_meta.hdr = pl_hdr_metadata_hdr10;
+    params.hint = &hdr10_meta;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.edr);
+    REQUIRE(r.color_space.hdr.max_luma > 0);
+    REQUIRE(r.color_space.hdr.max_cll > 0);
+
+    // Explicit HDR hint on wide-color-only display still selects HDR.
+    params = display_choose_defaults();
+    params.display_info = (struct pl_metal_display_info) {
+        .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+        .hdr = PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED,
+    };
+    params.allow_display_fallback = false;
+    params.hint = &pl_color_space_hdr10;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.cs_name == kCGColorSpaceITUR_2100_PQ);
+    REQUIRE(r.edr);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_PQ);
+
+    // Explicit HDR without layer EDR support falls back to SDR (with flag).
+    params.layer_supports_edr = false;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(!r.edr);
+    REQUIRE(r.edr_unavailable);
+    REQUIRE(r.cs_name == kCGColorSpaceSRGB);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+
+    // Unsupported HDR primaries fall back to the extended linear container.
+    struct pl_color_space odd_hdr = {
+        .primaries = PL_COLOR_PRIM_ADOBE,
+        .transfer = PL_COLOR_TRC_PQ,
+    };
+    params = display_choose_defaults();
+    params.allow_display_fallback = false;
+    params.hint = &odd_hdr;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.unsupported_hdr_primaries);
+    REQUIRE(r.unsupported_primaries == PL_COLOR_PRIM_ADOBE);
+    REQUIRE(r.pixel_format == MTLPixelFormatRGBA16Float);
+    REQUIRE(r.cs_name == kCGColorSpaceExtendedLinearSRGB);
+    REQUIRE(r.edr);
+    REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_709);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_LINEAR);
+    REQUIRE(r.color_space.hdr.max_luma == 10000);
+
+    // Explicit HLG keeps the HLG colorspace and EDR.
+    params = display_choose_defaults();
+    params.allow_display_fallback = false;
+    params.hint = &pl_color_space_bt2020_hlg;
+    mtl_sw_choose_config(&params, &r);
+    REQUIRE(r.cs_name == kCGColorSpaceITUR_2100_HLG);
+    REQUIRE(r.edr);
+    REQUIRE(r.color_space.transfer == PL_COLOR_TRC_HLG);
+
+    // Display probe handles missing/invalid displays and NULL output.
+    struct pl_metal_display_info info;
+    memset(&info, 0xAA, sizeof(info));
+    REQUIRE(!pl_metal_probe_display(0xFFFFFFFFu, &info));
+    REQUIRE(info.wide_color == PL_METAL_DISPLAY_SUPPORT_UNKNOWN);
+    REQUIRE(info.hdr == PL_METAL_DISPLAY_SUPPORT_UNKNOWN);
+    REQUIRE(!pl_metal_probe_display(0, NULL));
+
+    // Main display probe may legitimately be unavailable on headless hosts.
+    struct pl_metal_display_info main_info;
+    const bool have_main = pl_metal_probe_display(0, &main_info);
+    printf("metal: main display probe: %s (wide=%d hdr=%d)\n",
+           have_main ? "found" : "none",
+           (int) main_info.wide_color, (int) main_info.hdr);
+
+    // Off-main-thread probe must not claim HDR is known/unsupported.
+    struct probe_thread_ctx tctx = {0};
+    pthread_t thread;
+    REQUIRE(pthread_create(&thread, NULL, probe_thread_fn, &tctx) == 0);
+    REQUIRE(pthread_join(thread, NULL) == 0);
+    REQUIRE(!tctx.ok || tctx.info.hdr == PL_METAL_DISPLAY_SUPPORT_UNKNOWN);
+    if (tctx.ok) {
+        // If the probe saw wide-color but HDR is unknown (incomplete), config
+        // fallback must ignore it and keep safe SDR sRGB.
+        struct mtl_sw_choose_params tparams = display_choose_defaults();
+        tparams.display_info = tctx.info;
+        mtl_sw_choose_config(&tparams, &r);
+        REQUIRE(r.cs_name == kCGColorSpaceSRGB);
+        REQUIRE(!r.edr);
+        REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
+    }
+
+    printf("metal: display capability detection tests passed\n");
+}
+
+static void metal_swapchain_display_tests(pl_metal metal)
+{
+    struct pl_metal_display_info caps = {
+        .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+        .hdr = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+    };
+
+    MetalConfigTestLayer *layer = [[MetalConfigTestLayer alloc] init];
+    REQUIRE(layer);
+    layer.drawableSize = CGSizeMake(16, 16);
+
+    pl_swapchain sw = pl_metal_create_swapchain(metal,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) layer,
+            .display_info = &caps));
+    REQUIRE(sw);
+
+    // Complete supplied capabilities -> automatic default HDR10 PQ + EDR.
+    REQUIRE(layer.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+    require_layer_colorspace(layer, kCGColorSpaceITUR_2100_PQ);
+    REQUIRE(layer.wantsExtendedDynamicRangeContent);
+    REQUIRE(layer.EDRMetadata == nil);
+
+    // Explicit SDR sRGB hint is authoritative.
+    pl_swapchain_colorspace_hint(sw, &pl_color_space_srgb);
+    REQUIRE(layer.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+    require_layer_colorspace(layer, kCGColorSpaceSRGB);
+    REQUIRE(!layer.wantsExtendedDynamicRangeContent);
+    REQUIRE(layer.EDRMetadata == nil);
+
+    // Public NULL reset must restore display-derived fallback even though the
+    // previous explicit hint normalized to the same sRGB color space.
+    NSUInteger colorspace_sets_before_reset = layer->colorspace_sets;
+    pl_swapchain_colorspace_hint(sw, NULL);
+    REQUIRE(layer.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+    require_layer_colorspace(layer, kCGColorSpaceITUR_2100_PQ);
+    REQUIRE(layer.wantsExtendedDynamicRangeContent);
+    REQUIRE(layer.EDRMetadata == nil);
+    REQUIRE(layer->colorspace_sets > colorspace_sets_before_reset);
+
+    // Repeated reset is a dedup no-op.
+    NSUInteger colorspace_sets_after_reset = layer->colorspace_sets;
+    NSUInteger metadata_sets_after_reset = layer->edr_metadata_sets;
+    pl_swapchain_colorspace_hint(sw, NULL);
+    REQUIRE(layer->colorspace_sets == colorspace_sets_after_reset);
+    REQUIRE(layer->edr_metadata_sets == metadata_sets_after_reset);
+
+    // Frame color space reports the fallback if a drawable is available.
+    struct pl_swapchain_frame frame;
+    if (pl_swapchain_start_frame(sw, &frame)) {
+        REQUIRE(frame.fbo);
+        REQUIRE(frame.color_space.primaries == PL_COLOR_PRIM_BT_2020);
+        REQUIRE(frame.color_space.transfer == PL_COLOR_TRC_PQ);
+        REQUIRE(pl_swapchain_submit_frame(sw));
+        pl_swapchain_swap_buffers(sw);
+    } else {
+        printf("metal: no drawable for swapchain display fallback frame check\n");
+    }
+
+    // Metadata-only HDR change (same format/color space/EDR as auto HDR) must
+    // still reapply layer config and set CAEDRMetadata.
+    struct pl_color_space hdr_meta = pl_color_space_hdr10;
+    hdr_meta.hdr = pl_hdr_metadata_hdr10;
+    NSUInteger metadata_sets_before = layer->edr_metadata_sets;
+    pl_swapchain_colorspace_hint(sw, &hdr_meta);
+    REQUIRE(layer.pixelFormat == MTLPixelFormatBGR10A2Unorm);
+    require_layer_colorspace(layer, kCGColorSpaceITUR_2100_PQ);
+    REQUIRE(layer.wantsExtendedDynamicRangeContent);
+    REQUIRE(layer.EDRMetadata != nil);
+    REQUIRE(layer->edr_metadata_sets > metadata_sets_before);
+
+    // Reset back to empty-metadata auto HDR must clear EDRMetadata too.
+    NSUInteger metadata_sets_before_reset = layer->edr_metadata_sets;
+    pl_swapchain_colorspace_hint(sw, NULL);
+    REQUIRE(layer.EDRMetadata == nil);
+    REQUIRE(layer.wantsExtendedDynamicRangeContent);
+    REQUIRE(layer->edr_metadata_sets > metadata_sets_before_reset);
+
+    pl_swapchain_destroy(&sw);
+    [layer release];
+    printf("metal: swapchain display fallback/reset/EDR metadata tests ok\n");
+}
+
 int main()
 {
     pl_log log = pl_test_logger();
+
+    // Pure capability/config tests do not require a GPU or SPIR-V compiler.
+    metal_display_caps_tests();
 
     pl_metal metal = pl_metal_create(log, NULL);
     if (!metal) {
@@ -1226,6 +1605,9 @@ int main()
     // ---- presentation feedback (seam + swapchain lifecycle) ----
     metal_present_feedback_seam_tests();
     metal_present_feedback_swapchain_tests(metal);
+
+    // ---- display fallback, public reset and EDR metadata updates ----
+    metal_swapchain_display_tests(metal);
 
     // ---- custom queue parameter ownership ----
     metal_queue_param_test(log, metal);

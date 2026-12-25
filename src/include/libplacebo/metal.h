@@ -46,6 +46,37 @@ PL_API pl_metal pl_metal_create(pl_log log, const struct pl_metal_params *params
 PL_API void pl_metal_destroy(pl_metal *metal);
 PL_API pl_metal pl_metal_get(pl_gpu gpu);
 
+// Tri-state display capability result.
+enum pl_metal_display_support {
+    // Capability could not be queried (e.g. off the main thread or headless).
+    PL_METAL_DISPLAY_SUPPORT_UNKNOWN = 0,
+    // Capability was queried and is not supported.
+    PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED,
+    // Capability was queried and is supported.
+    PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
+};
+
+// Color capabilities of a display, used as a best-effort fallback hint for
+// automatic swapchain configuration when no explicit colorspace hint is set.
+struct pl_metal_display_info {
+    // Wide-color (Display P3) output support.
+    enum pl_metal_display_support wide_color;
+    // HDR/EDR output support (display EDR headroom > 1.0).
+    enum pl_metal_display_support hdr;
+};
+
+// Query display color capabilities for a CGDirectDisplayID (0 = main display).
+//
+// Wide-color detection uses CoreGraphics and is safe to call from any thread.
+// HDR/EDR detection queries NSScreen when AppKit is available and only when
+// called on the main thread; off the main thread `hdr` is left UNKNOWN. Never
+// dispatches to the main thread. `out` must be non-NULL; when it is NULL or no
+// online display is available (e.g. headless), returns false and/or leaves
+// fields as UNKNOWN. A returned struct may still be partial (e.g. hdr UNKNOWN);
+// swapchain automatic fallback ignores incomplete results.
+PL_API bool pl_metal_probe_display(uint32_t display_id,
+                                   struct pl_metal_display_info *out);
+
 struct pl_metal_swapchain_params {
     // CAMetalLayer to present onto (bridged to void *). Required.
     void *layer;
@@ -62,6 +93,13 @@ struct pl_metal_swapchain_params {
     // observed presentation timestamp; zero (the default) preserves the legacy
     // behavior and reports no presentation feedback.
     bool present_feedback;
+    // Optional display capabilities used only as a fallback when no explicit
+    // colorspace hint is active. Pass a complete pl_metal_display_info (e.g.
+    // from pl_metal_probe_display(), or populated by the caller for the
+    // layer's display). If NULL or incomplete (any field UNKNOWN), no
+    // display-derived fallback is applied and built-in SDR sRGB defaults are
+    // used. Explicit colorspace hints always take precedence.
+    const struct pl_metal_display_info *display_info;
 };
 
 #define pl_metal_swapchain_params(...) \

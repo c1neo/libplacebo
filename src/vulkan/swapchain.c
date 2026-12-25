@@ -1085,6 +1085,11 @@ static void vk_sw_colorspace_hint(pl_swapchain sw, const struct pl_color_space *
     struct priv *p = PL_PRIV(sw);
     pl_mutex_lock(&p->lock);
 
+    // Preserve legacy behavior for NULL reset: explicit sRGB.
+    const struct pl_color_space srgb = pl_color_space_srgb;
+    if (!csp)
+        csp = &srgb;
+
     // This should never fail if the swapchain already exists
     bool ok = pick_surf_format(sw, csp);
 

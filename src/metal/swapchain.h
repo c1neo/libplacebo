@@ -19,6 +19,12 @@
 
 #include <libplacebo/swapchain.h>
 
+#import <CoreGraphics/CoreGraphics.h>
+#import <Metal/Metal.h>
+
+#include <libplacebo/colorspace.h>
+#include <libplacebo/metal.h>
+
 // Internal-only presentation feedback state and deterministic test seam for
 // the Metal swapchain. Not part of the public API.
 
@@ -61,3 +67,44 @@ void mtl_present_feedback_test_discard_handler(struct mtl_present_feedback *fb,
 void mtl_present_feedback_test_run_handler(struct mtl_present_feedback *fb,
                                            uint64_t swap_id,
                                            double presented_time);
+
+#import <CoreGraphics/CoreGraphics.h>
+#import <Metal/Metal.h>
+
+#include <libplacebo/colorspace.h>
+#include <libplacebo/metal.h>
+
+struct mtl_sw_choose_params {
+    // Raw caller colorspace hint (NULL for reset/default).
+    const struct pl_color_space *hint;
+    // True for implicit/default/reset hints; false for explicit hints.
+    bool allow_display_fallback;
+    // Display capabilities used only when allow_display_fallback is true.
+    struct pl_metal_display_info display_info;
+    bool layer_supports_edr;
+    int alpha_bits;
+    int color_bits;
+    bool disable_10bit_sdr;
+    bool has_bgr10;
+    bool has_rgba16f;
+};
+
+struct mtl_sw_choose_result {
+    MTLPixelFormat pixel_format;
+    CFStringRef cs_name;
+    bool edr;
+    struct pl_color_space color_space;
+
+    // Logging flags for the wrapper (not used by the pure decision itself).
+    bool edr_unavailable;
+    bool unsupported_hdr_primaries;
+    enum pl_color_primaries unsupported_primaries;
+};
+
+// Returns true if `hint` means "reset to preferred/default settings".
+bool mtl_sw_hint_is_reset(const struct pl_color_space *hint);
+
+// Pure capability-to-config decision: maps a hint, display capabilities, and
+// layer/format constraints to the layer configuration and reported space.
+void mtl_sw_choose_config(const struct mtl_sw_choose_params *params,
+                          struct mtl_sw_choose_result *out);

@@ -72,7 +72,9 @@ PL_API bool pl_swapchain_resize(pl_swapchain sw, int *width, int *height);
 //
 // Note: Calling this function a second time completely overrides any
 // previously specified hint. So calling this on {0} or NULL resets the
-// swapchain back to its initial/preferred colorspace.
+// swapchain back to its initial/preferred colorspace. NULL is passed through
+// to the backend as a reset, allowing backends to select a preferred colorspace
+// (e.g. based on display capabilities).
 //
 // Note: If `csp->transfer` is a HDR transfer curve but HDR metadata is left
 // unspecified, the HDR metadata defaults to `pl_hdr_metadata_hdr10`.

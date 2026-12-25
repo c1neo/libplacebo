@@ -45,12 +45,14 @@
 #import <QuartzCore/CAEDRMetadata.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <objc/message.h>
 #include <libkern/OSByteOrder.h>
 #include <pthread.h>
 #include <Block.h>
 
 // Interne Header VOR <libplacebo/metal.h> (PL_DEPRECATED_IN-Redefine, siehe gpu.h).
 #include "gpu.h"
+#include "swapchain.h"
 #include "../swapchain.h"
 #include "swapchain.h"
 
@@ -332,6 +334,9 @@ struct pl_sw_metal {
     int color_bits;
     bool disable_10bit_sdr;
 
+    // Detected or caller-supplied display capabilities (fallback hint only).
+    struct pl_metal_display_info display_info;
+
     // Active layer configuration
     MTLPixelFormat pixel_format;
     CFStringRef cs_name;    // static CGColorSpace name, non-owning; NULL = nil
@@ -349,6 +354,7 @@ struct pl_sw_metal {
 
     // Last normalized colorspace hint, to skip no-op hints entirely.
     bool have_last_hint;
+    bool last_hint_explicit;
     struct pl_color_space last_hint;
 };
 
@@ -418,6 +424,90 @@ static bool layer_supports_edr(CAMetalLayer *layer)
     // probe rather than messaging an unrecognized selector (e.g. on tvOS).
     return [layer respondsToSelector:
             @selector(setWantsExtendedDynamicRangeContent:)];
+}
+
+// Query NSScreen EDR headroom without linking AppKit: only if AppKit is
+// already loaded (e.g. in a GUI app/mpv), and only on the main thread.
+static enum pl_metal_display_support probe_screen_hdr(CGDirectDisplayID did)
+{
+    if (![NSThread isMainThread])
+        return PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
+
+    @autoreleasepool {
+        Class screenClass = NSClassFromString(@"NSScreen");
+        if (!screenClass)
+            return PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
+
+        SEL screensSel = sel_registerName("screens");
+        if (![screenClass respondsToSelector:screensSel])
+            return PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
+
+        id screens = ((id (*)(id, SEL)) objc_msgSend)((id) screenClass,
+                                                       screensSel);
+        if (![screens isKindOfClass:[NSArray class]])
+            return PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
+
+        for (id candidate in (NSArray *) screens) {
+            SEL descSel = sel_registerName("deviceDescription");
+            id desc = ((id (*)(id, SEL)) objc_msgSend)(candidate, descSel);
+            if (![desc isKindOfClass:[NSDictionary class]])
+                continue;
+
+            NSNumber *num = ((NSDictionary *) desc)[@"NSScreenNumber"];
+            if (![num isKindOfClass:[NSNumber class]] ||
+                num.unsignedIntValue != (unsigned int) did)
+            {
+                continue;
+            }
+
+            // Do not fall back to NSScreen.mainScreen: it tracks the key
+            // window's screen, not CGMainDisplayID().
+            SEL maxEdrSel = sel_registerName(
+                "maximumPotentialExtendedDynamicRangeColorComponentValue");
+            if (![candidate respondsToSelector:maxEdrSel])
+                return PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
+
+            if (@available(macOS 10.15, *)) {
+                CGFloat potential =
+                    ((CGFloat (*)(id, SEL)) objc_msgSend)(candidate, maxEdrSel);
+                return potential > 1.0 ? PL_METAL_DISPLAY_SUPPORT_SUPPORTED
+                                       : PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED;
+            }
+            return PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
+        }
+    }
+    return PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
+}
+
+PL_API bool pl_metal_probe_display(uint32_t display_id,
+                                   struct pl_metal_display_info *out)
+{
+    if (!out)
+        return false;
+    *out = (struct pl_metal_display_info) {0};
+
+    CGDirectDisplayID did = display_id ? (CGDirectDisplayID) display_id
+                                      : CGMainDisplayID();
+    if (!did || CGDisplayIsOnline(did) != true ||
+        CGDisplayPixelsWide(did) == 0 || CGDisplayPixelsHigh(did) == 0)
+    {
+        return false;
+    }
+
+    // CoreGraphics display color space access is safe off the main thread and
+    // reliably reports wide-gamut display profiles (e.g. Display P3).
+    CGColorSpaceRef cs = CGDisplayCopyColorSpace(did);
+    if (cs) {
+        if (@available(macOS 10.12, *)) {
+            out->wide_color = CGColorSpaceIsWideGamutRGB(cs)
+                ? PL_METAL_DISPLAY_SUPPORT_SUPPORTED
+                : PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED;
+        }
+        CGColorSpaceRelease(cs);
+    }
+
+    out->hdr = probe_screen_hdr(did);
+    return true;
 }
 
 static inline uint16_t sei_xy(float v)
@@ -541,12 +631,15 @@ static CAEDRMetadata *create_hdr10_metadata(const struct pl_hdr_metadata *hdr,
 //  - If EDR is requested but CAMetalLayer cannot enable it, or if named
 //    colorspace creation fails in apply_layer_config(), fall back to SDR and
 //    report the actual configuration.
+//  - With no explicit hint (initial/reset), complete display capabilities are
+//    used as a best-effort fallback: an HDR/EDR-capable display selects HDR10
+//    PQ (BT.2020) when the layer supports EDR; otherwise a wide-color display
+//    selects SDR Display P3; unknown/incomplete/headless display info keeps
+//    SDR sRGB.
 static struct pl_color_space normalize_hint(const struct pl_color_space *hint_in)
 {
     struct pl_color_space hint = hint_in ? *hint_in : pl_color_space_srgb;
-    if (hint.primaries == PL_COLOR_PRIM_UNKNOWN &&
-        hint.transfer == PL_COLOR_TRC_UNKNOWN)
-    {
+    if (mtl_sw_hint_is_reset(hint_in)) {
         // NULL/{0} resets to the preferred SDR colorspace.
         hint = pl_color_space_srgb;
     }
@@ -557,20 +650,49 @@ static struct pl_color_space normalize_hint(const struct pl_color_space *hint_in
     return hint;
 }
 
-static void choose_config(pl_swapchain sw, const struct pl_color_space *hint_in,
-                          MTLPixelFormat *out_pf, CFStringRef *out_cs,
-                          bool *out_edr, struct pl_color_space *out_space)
+bool mtl_sw_hint_is_reset(const struct pl_color_space *hint)
 {
-    struct pl_sw_metal *p = PL_PRIV(sw);
-    CAMetalLayer *layer = sw_layer(p);
+    return !hint ||
+           (hint->primaries == PL_COLOR_PRIM_UNKNOWN &&
+            hint->transfer == PL_COLOR_TRC_UNKNOWN);
+}
 
-    struct pl_color_space hint = normalize_hint(hint_in);
+void mtl_sw_choose_config(const struct mtl_sw_choose_params *params,
+                          struct mtl_sw_choose_result *out)
+{
+    *out = (struct mtl_sw_choose_result) {0};
 
-    const int alpha_bits = PL_MAX(p->alpha_bits, 0);
-    const int color_bits = PL_MAX(p->color_bits, 0);
+    struct pl_color_space hint = normalize_hint(params->hint);
+
+    // Automatic display capability fallback only applies when the caller has
+    // not supplied an explicit hint (initial/reset state), and only when the
+    // capability info is complete. Explicit hints are authoritative and must
+    // not be overridden by detected capabilities.
+    const bool display_known =
+        params->display_info.wide_color != PL_METAL_DISPLAY_SUPPORT_UNKNOWN &&
+        params->display_info.hdr != PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
+    if (params->allow_display_fallback && display_known) {
+        if (params->display_info.hdr == PL_METAL_DISPLAY_SUPPORT_SUPPORTED &&
+            params->layer_supports_edr)
+        {
+            // HDR/EDR-capable display: default to standard HDR10 PQ output.
+            // Metadata remains as supplied (empty here), preserving existing
+            // PQ metadata behavior.
+            hint = pl_color_space_hdr10;
+        } else if (params->display_info.wide_color ==
+                   PL_METAL_DISPLAY_SUPPORT_SUPPORTED)
+        {
+            // Wide-color SDR display: expose Display P3 while keeping SDR.
+            hint = pl_color_space_srgb;
+            hint.primaries = PL_COLOR_PRIM_DISPLAY_P3;
+        }
+    }
+
+    const int alpha_bits = PL_MAX(params->alpha_bits, 0);
+    const int color_bits = PL_MAX(params->color_bits, 0);
     const bool opaque = alpha_bits == 0;
-    const bool has_bgr10 = p->has_bgr10;
-    const bool has_rgba16f = p->has_rgba16f;
+    const bool has_bgr10 = params->has_bgr10;
+    const bool has_rgba16f = params->has_rgba16f;
 
     bool is_pq = hint.transfer == PL_COLOR_TRC_PQ;
     bool is_hlg = hint.transfer == PL_COLOR_TRC_HLG;
@@ -579,9 +701,8 @@ static void choose_config(pl_swapchain sw, const struct pl_color_space *hint_in,
     bool hdr_linear = false; // HDR hint converted to linear after a fallback
     bool needs_edr = is_pq || is_hlg || is_scrgb;
 
-    if (needs_edr && !layer_supports_edr(layer)) {
-        PL_WARN(sw, "CAMetalLayer lacks extended dynamic range support; "
-                "falling back to SDR output");
+    if (needs_edr && !params->layer_supports_edr) {
+        out->edr_unavailable = true;
         hint.transfer = PL_COLOR_TRC_SRGB;
         is_pq = is_hlg = is_scrgb = false;
         is_linear = false;
@@ -612,17 +733,17 @@ static void choose_config(pl_swapchain sw, const struct pl_color_space *hint_in,
                 pf = MTLPixelFormatRGBA16Float;
             else
                 pf = MTLPixelFormatBGR10A2Unorm;
-            *out_pf = pf;
-            *out_cs = cs;
-            *out_edr = true;
-            *out_space = hint;
+            out->pixel_format = pf;
+            out->cs_name = cs;
+            out->edr = true;
+            out->color_space = hint;
             return;
         }
 
         // Unsupported primaries for direct PQ/HLG signaling: use the EDR
         // linear container instead and let the renderer convert to linear.
-        PL_WARN(sw, "Unsupported HDR primaries %d for direct signaling; "
-                "falling back to extended linear sRGB", (int) hint.primaries);
+        out->unsupported_hdr_primaries = true;
+        out->unsupported_primaries = hint.primaries;
         hint.primaries = PL_COLOR_PRIM_BT_709;
         hint.transfer = PL_COLOR_TRC_LINEAR;
         if (!hint.hdr.max_luma)
@@ -660,21 +781,21 @@ static void choose_config(pl_swapchain sw, const struct pl_color_space *hint_in,
         space.transfer = trc;
         if (is_scrgb && !space.hdr.max_luma)
             space.hdr.max_luma = 10000; // scRGB's nominal peak
-        *out_pf = has_rgba16f ? MTLPixelFormatRGBA16Float
-                              : MTLPixelFormatBGRA8Unorm;
-        *out_cs = cs;
-        *out_edr = true;
-        *out_space = space;
+        out->pixel_format = has_rgba16f ? MTLPixelFormatRGBA16Float
+                                        : MTLPixelFormatBGRA8Unorm;
+        out->cs_name = cs;
+        out->edr = true;
+        out->color_space = space;
         return;
     }
 
     // SDR path.
-    *out_edr = false;
+    out->edr = false;
     MTLPixelFormat pf;
     if (color_bits > 10 || alpha_bits > 8) {
         pf = has_rgba16f ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
     } else if (opaque && (color_bits == 0 || color_bits > 8) &&
-               !p->disable_10bit_sdr && color_bits <= 10 && has_bgr10)
+               !params->disable_10bit_sdr && color_bits <= 10 && has_bgr10)
     {
         // Default (color_bits == 0) and >8-bit SDR use 10-bit direct-to-display.
         pf = MTLPixelFormatBGR10A2Unorm;
@@ -687,13 +808,51 @@ static void choose_config(pl_swapchain sw, const struct pl_color_space *hint_in,
     space.hdr = pl_hdr_metadata_empty;  // SDR swapchains carry no HDR metadata
     if (hint.primaries == PL_COLOR_PRIM_DISPLAY_P3) {
         space.primaries = PL_COLOR_PRIM_DISPLAY_P3;
-        *out_cs = kCGColorSpaceDisplayP3;
+        out->cs_name = kCGColorSpaceDisplayP3;
     } else {
         space.primaries = PL_COLOR_PRIM_BT_709;
-        *out_cs = kCGColorSpaceSRGB;
+        out->cs_name = kCGColorSpaceSRGB;
     }
-    *out_pf = pf;
-    *out_space = space;
+    out->pixel_format = pf;
+    out->color_space = space;
+}
+
+static void choose_config(pl_swapchain sw, const struct pl_color_space *hint_in,
+                          bool allow_display_fallback,
+                          MTLPixelFormat *out_pf, CFStringRef *out_cs,
+                          bool *out_edr, struct pl_color_space *out_space)
+{
+    struct pl_sw_metal *p = PL_PRIV(sw);
+    CAMetalLayer *layer = sw_layer(p);
+
+    struct mtl_sw_choose_params params = {
+        .hint = hint_in,
+        .allow_display_fallback = allow_display_fallback,
+        .display_info = p->display_info,
+        .layer_supports_edr = layer_supports_edr(layer),
+        .alpha_bits = p->alpha_bits,
+        .color_bits = p->color_bits,
+        .disable_10bit_sdr = p->disable_10bit_sdr,
+        .has_bgr10 = p->has_bgr10,
+        .has_rgba16f = p->has_rgba16f,
+    };
+    struct mtl_sw_choose_result res;
+    mtl_sw_choose_config(&params, &res);
+
+    if (res.edr_unavailable) {
+        PL_WARN(sw, "CAMetalLayer lacks extended dynamic range support; "
+                "falling back to SDR output");
+    }
+    if (res.unsupported_hdr_primaries) {
+        PL_WARN(sw, "Unsupported HDR primaries %d for direct signaling; "
+                "falling back to extended linear sRGB",
+                (int) res.unsupported_primaries);
+    }
+
+    *out_pf = res.pixel_format;
+    *out_cs = res.cs_name;
+    *out_edr = res.edr;
+    *out_space = res.color_space;
 }
 
 // Push the active configuration onto the CAMetalLayer. Must be called with no
@@ -875,22 +1034,24 @@ static void mtl_sw_colorspace_hint(pl_swapchain sw, const struct pl_color_space 
 {
     struct pl_sw_metal *p = PL_PRIV(sw);
 
+    const bool explicit_hint = !mtl_sw_hint_is_reset(csp);
     struct pl_color_space hint = normalize_hint(csp);
-    if (p->have_last_hint && pl_color_space_equal(&p->last_hint, &hint))
+    if (p->have_last_hint && p->last_hint_explicit == explicit_hint &&
+        pl_color_space_equal(&p->last_hint, &hint))
         return;
     p->last_hint = hint;
+    p->last_hint_explicit = explicit_hint;
     p->have_last_hint = true;
 
     MTLPixelFormat pf;
     CFStringRef cs;
     bool edr;
     struct pl_color_space space;
-    choose_config(sw, csp, &pf, &cs, &edr, &space);
+    choose_config(sw, csp, !explicit_hint, &pf, &cs, &edr, &space);
 
     const bool changed = p->pixel_format != pf || p->cs_name != cs ||
                          p->edr != edr ||
-                         p->csp.primaries != space.primaries ||
-                         p->csp.transfer != space.transfer;
+                         !pl_color_space_equal(&p->csp, &space);
     p->pixel_format = pf;
     p->cs_name = cs;
     p->edr = edr;
@@ -1224,6 +1385,14 @@ static pl_swapchain create_swapchain(pl_gpu gpu,
     p->disable_10bit_sdr = params ? params->disable_10bit_sdr : false;
     p->alpha = p->alpha_bits > 0 ? PL_ALPHA_INDEPENDENT : PL_ALPHA_NONE;
 
+    // Default-safe: no automatic main-display probe. Callers pass explicit
+    // display_info (e.g. from pl_metal_probe_display()) for their layer.
+    if (params && params->display_info) {
+        p->display_info = *params->display_info;
+    } else {
+        p->display_info = (struct pl_metal_display_info) {0};
+    }
+
     layer.device = dev;
     layer.framebufferOnly = NO; // allow blit/sample access off the drawable
     layer.displaySyncEnabled = YES;
@@ -1234,15 +1403,27 @@ static pl_swapchain create_swapchain(pl_gpu gpu,
     p->has_bgr10 = find_fmt_for_mtl(gpu, MTLPixelFormatBGR10A2Unorm, true) != NULL;
     p->has_rgba16f = find_fmt_for_mtl(gpu, MTLPixelFormatRGBA16Float, true) != NULL;
 
-    // Initial config: preferred SDR sRGB colorspace.
-    struct pl_color_space initial = pl_color_space_srgb;
-    choose_config(sw, &initial, &p->pixel_format, &p->cs_name, &p->edr,
+    // Initial config: display capability fallback (SDR sRGB if unknown).
+    choose_config(sw, NULL, true, &p->pixel_format, &p->cs_name, &p->edr,
                   &p->csp);
-    p->last_hint = normalize_hint(&initial);
+    p->last_hint = normalize_hint(NULL);
+    p->last_hint_explicit = false;
     p->have_last_hint = true;
     apply_layer_config(sw);
     p->config_dirty = false;
 
+    if (p->display_info.wide_color != PL_METAL_DISPLAY_SUPPORT_UNKNOWN ||
+        p->display_info.hdr != PL_METAL_DISPLAY_SUPPORT_UNKNOWN)
+    {
+        static const char *support_names[] = {
+            [PL_METAL_DISPLAY_SUPPORT_UNKNOWN] = "unknown",
+            [PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED] = "no",
+            [PL_METAL_DISPLAY_SUPPORT_SUPPORTED] = "yes",
+        };
+        PL_INFO(sw, "Metal display capabilities: wide-color %s, HDR %s",
+                support_names[p->display_info.wide_color],
+                support_names[p->display_info.hdr]);
+    }
     PL_INFO(sw, "Metal swapchain created: depth %d (max drawables %lu)",
             p->swapchain_depth, (unsigned long) layer.maximumDrawableCount);
     return sw;
