@@ -103,8 +103,10 @@ void pl_metal_destroy(pl_metal *pmetal)
         return;
 
     pl_metal metal = *pmetal;
-    if (metal->gpu)
-        pl_gpu_destroy(metal->gpu);
+    if (metal->gpu) {
+        if (!pl_gpu_destroy(metal->gpu))
+            return; // GPU/wrapper remain valid on rejected destruction
+    }
     if (metal->queue)
         [(__bridge id<MTLCommandQueue>) metal->queue release];
     if (metal->device)

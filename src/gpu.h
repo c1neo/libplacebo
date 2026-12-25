@@ -48,6 +48,8 @@ struct pl_gpu_fns {
     // must not be called on NULL. (The NULL checks are done by the pl_*_destroy
     // wrappers)
     void (*destroy)(pl_gpu gpu);
+    // Optional: atomically validate/mark destruction started; false rejects.
+    bool (*destroy_begin)(pl_gpu gpu);
     void (*tex_destroy)(pl_gpu, pl_tex);
     void (*buf_destroy)(pl_gpu, pl_buf);
     void (*pass_destroy)(pl_gpu, pl_pass);
@@ -79,7 +81,7 @@ struct pl_gpu_fns {
 
 // All resources such as textures and buffers allocated from the GPU must be
 // destroyed before calling pl_destroy.
-void pl_gpu_destroy(pl_gpu gpu);
+bool pl_gpu_destroy(pl_gpu gpu);
 
 // Returns true if the device supports interop. This is considered to be
 // the case if at least one of `gpu->export/import_caps` is nonzero.

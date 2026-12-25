@@ -18,6 +18,7 @@
 /* Metal GPU backend: gpu object, synchronization and vtable.
  * Encoding batches into one pending MTLCommandBuffer, synchronized via
  * generation-stamped resources and an MTLSharedEvent. Manual MRC (no ARC).
+ * Public entries serialize on a recursive lock; callbacks run unlocked.
  */
 
 #import <Metal/Metal.h>
@@ -39,10 +40,161 @@ static void mtl_wait_detached_commit(struct pl_gpu_metal *p);
 static void mtl_callback_commit_pending(struct pl_gpu_metal *p,
                                         id<MTLCommandBuffer> cb);
 static void mtl_callbacks_discard_pending(struct pl_gpu_metal *p);
-static void mtl_drain_callbacks_impl(pl_gpu gpu, bool force);
 static bool mtl_process_cb_errors(struct pl_gpu_metal *p);
 
 static void mtl_record_failed_gen(struct pl_gpu_metal *p, uint64_t gen);
+static void mtl_callbacks_collect_locked(struct pl_gpu_metal *p, bool force);
+static void mtl_callbacks_drain_all(pl_gpu gpu);
+
+// Current thread's active user callback owner, if any.
+static _Thread_local struct pl_gpu_metal *mtl_tls_callback_owner;
+
+// Current thread's active GPU operation references.
+#define MTL_TLS_OP_MAX 8
+struct mtl_tls_op {
+    struct pl_gpu_metal *p;
+    int depth;
+};
+static _Thread_local struct mtl_tls_op mtl_tls_ops[MTL_TLS_OP_MAX];
+static _Thread_local int mtl_tls_num_ops;
+
+static void mtl_tls_op_push(struct pl_gpu_metal *p)
+{
+    for (int i = 0; i < mtl_tls_num_ops; i++) {
+        if (mtl_tls_ops[i].p == p) {
+            mtl_tls_ops[i].depth++;
+            return;
+        }
+    }
+    pl_assert(mtl_tls_num_ops < MTL_TLS_OP_MAX);
+    mtl_tls_ops[mtl_tls_num_ops++] =
+        (struct mtl_tls_op) { .p = p, .depth = 1 };
+}
+
+static void mtl_tls_op_pop(struct pl_gpu_metal *p)
+{
+    for (int i = 0; i < mtl_tls_num_ops; i++) {
+        if (mtl_tls_ops[i].p != p)
+            continue;
+        if (--mtl_tls_ops[i].depth == 0) {
+            mtl_tls_ops[i] = mtl_tls_ops[--mtl_tls_num_ops];
+        }
+        return;
+    }
+    pl_assert(false);
+}
+
+static bool mtl_tls_in_op(struct pl_gpu_metal *p)
+{
+    for (int i = 0; i < mtl_tls_num_ops; i++) {
+        if (mtl_tls_ops[i].p == p && mtl_tls_ops[i].depth > 0)
+            return true;
+    }
+    return false;
+}
+
+void mtl_gpu_lock(struct pl_gpu_metal *p)
+{
+    pl_mutex_lock(&p->lock);
+    p->lock_depth++;
+}
+
+void mtl_gpu_unlock(struct pl_gpu_metal *p)
+{
+    pl_assert(p->lock_depth > 0);
+    p->lock_depth--;
+    pl_mutex_unlock(&p->lock);
+}
+
+// Release all recursion levels for a blocking wait; reacquire before using p.
+static int mtl_gpu_suspend(struct pl_gpu_metal *p)
+{
+    int depth = p->lock_depth;
+    if (!depth)
+        return 0;
+    p->lock_depth = 0;
+    for (int i = 0; i < depth; i++)
+        pl_mutex_unlock(&p->lock);
+    return depth;
+}
+
+static void mtl_gpu_resume(struct pl_gpu_metal *p, int depth)
+{
+    if (!depth)
+        return;
+    for (int i = 0; i < depth; i++)
+        pl_mutex_lock(&p->lock);
+    p->lock_depth = depth;
+}
+
+bool mtl_gpu_in_callback(void)
+{
+    return mtl_tls_callback_owner != NULL;
+}
+
+bool mtl_gpu_op_begin(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_gpu_lock(p);
+    if (p->destroying) {
+        mtl_gpu_unlock(p);
+        return false;
+    }
+    pl_mutex_lock(&p->ops_lock);
+    p->active_ops++;
+    pl_mutex_unlock(&p->ops_lock);
+    mtl_tls_op_push(p);
+    mtl_gpu_unlock(p);
+    return true;
+}
+
+void mtl_gpu_op_end(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_tls_op_pop(p);
+    pl_mutex_lock(&p->ops_lock);
+    pl_assert(p->active_ops > 0);
+    p->active_ops--;
+    if (p->active_ops == 0)
+        pl_cond_broadcast(&p->ops_cond);
+    pl_mutex_unlock(&p->ops_lock);
+}
+
+static bool mtl_gpu_destroy_begin(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    if (mtl_tls_callback_owner == p || mtl_any_swapchain_locked() ||
+        mtl_tls_in_op(p))
+        return false;
+
+    for (;;) {
+        // Wait for in-flight creators/operations to publish.
+        pl_mutex_lock(&p->ops_lock);
+        while (p->active_ops > 0)
+            pl_cond_wait(&p->ops_cond, &p->ops_lock);
+        pl_mutex_unlock(&p->ops_lock);
+
+        mtl_gpu_lock(p);
+        if (p->destroying || p->active_frames > 0 ||
+            p->live_swapchains > 0 || p->num_fx > 0 ||
+            p->callback_running)
+        {
+            mtl_gpu_unlock(p);
+            return false;
+        }
+        // Recheck under ops_lock before marking destroying.
+        pl_mutex_lock(&p->ops_lock);
+        if (p->active_ops > 0) {
+            pl_mutex_unlock(&p->ops_lock);
+            mtl_gpu_unlock(p);
+            continue;
+        }
+        p->destroying = true;
+        pl_mutex_unlock(&p->ops_lock);
+        mtl_gpu_unlock(p);
+        return true;
+    }
+}
 
 static struct mtl_failed_flag *mtl_failed_create(void)
 {
@@ -367,25 +519,30 @@ static void mtl_callback_task_release(struct mtl_callback_task *t)
         pl_free(t);
 }
 
-void mtl_callback_add(pl_gpu gpu, void (*callback)(void *), void *priv)
+static void mtl_callback_add_impl(pl_gpu gpu, void (*callback)(void *),
+                                  void *priv, bool ready)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
-    if (!callback)
+    if (!callback || p->destroying)
         return;
-
-    if (!p->pending_cb) {
-        // No command buffer exists to order against; complete immediately.
-        callback(priv);
-        return;
-    }
 
     struct mtl_callback_task *t = pl_zalloc(NULL, sizeof(*t));
     atomic_init(&t->refs, 1);
-    atomic_init(&t->ready, 0);
+    atomic_init(&t->ready, 1);
     t->gen = p->current_gen;
     t->callback = callback;
     t->priv = priv;
 
+    if (ready || !p->pending_cb) {
+        if (p->deliver_tail)
+            p->deliver_tail->next = t;
+        else
+            p->deliver_head = t;
+        p->deliver_tail = t;
+        return;
+    }
+
+    atomic_store_explicit(&t->ready, 0, memory_order_relaxed);
     if (p->callbacks_tail)
         p->callbacks_tail->next = t;
     else
@@ -399,6 +556,16 @@ void mtl_callback_add(pl_gpu gpu, void (*callback)(void *), void *priv)
         p->cap_cb_callbacks = newcap;
     }
     p->cb_callbacks[p->num_cb_callbacks++] = t;
+}
+
+void mtl_callback_add(pl_gpu gpu, void (*callback)(void *), void *priv)
+{
+    mtl_callback_add_impl(gpu, callback, priv, false);
+}
+
+void mtl_callback_add_ready(pl_gpu gpu, void (*callback)(void *), void *priv)
+{
+    mtl_callback_add_impl(gpu, callback, priv, true);
 }
 
 static void mtl_callbacks_discard_pending(struct pl_gpu_metal *p)
@@ -468,9 +635,8 @@ static bool mtl_callback_task_ready(struct pl_gpu_metal *p,
     return false;
 }
 
-static void mtl_drain_callbacks_impl(pl_gpu gpu, bool force)
+static void mtl_callbacks_collect_locked(struct pl_gpu_metal *p, bool force)
 {
-    struct pl_gpu_metal *p = PL_PRIV(gpu);
     while (p->callbacks_head) {
         struct mtl_callback_task *t = p->callbacks_head;
         if (!force && !mtl_callback_task_ready(p, t))
@@ -478,12 +644,12 @@ static void mtl_drain_callbacks_impl(pl_gpu gpu, bool force)
         p->callbacks_head = t->next;
         if (!p->callbacks_head)
             p->callbacks_tail = NULL;
-        void (*cb)(void *) = t->callback;
-        void *priv = t->priv;
-        atomic_store_explicit(&t->ready, 1, memory_order_relaxed);
-        mtl_callback_task_release(t); // drop the queue's reference
-        if (cb)
-            cb(priv);
+        t->next = NULL;
+        if (p->deliver_tail)
+            p->deliver_tail->next = t;
+        else
+            p->deliver_head = t;
+        p->deliver_tail = t;
     }
 }
 
@@ -491,7 +657,88 @@ void mtl_drain_callbacks(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
     mtl_process_cb_errors(p);
-    mtl_drain_callbacks_impl(gpu, false);
+    mtl_callbacks_collect_locked(p, false);
+}
+
+static void mtl_callbacks_runner_stop(struct pl_gpu_metal *p)
+{
+    mtl_gpu_lock(p);
+    // Drop callback_lock before clearing callback_running (p->lock held), so
+    // teardown never sees an idle runner while callback_lock is held.
+    pl_mutex_unlock(&p->callback_lock);
+    p->callback_running = false;
+    mtl_gpu_unlock(p);
+}
+
+static void mtl_callbacks_pump_impl(pl_gpu gpu, bool respect_swap_lock)
+{
+    if (respect_swap_lock && mtl_any_swapchain_locked())
+        return;
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_gpu_lock(p);
+    mtl_callbacks_collect_locked(p, false);
+    if (p->callback_running || !p->deliver_head) {
+        mtl_gpu_unlock(p);
+        return;
+    }
+    p->callback_running = true;
+    mtl_gpu_unlock(p);
+
+    pl_mutex_lock(&p->callback_lock);
+    for (;;) {
+        if (respect_swap_lock && mtl_any_swapchain_locked()) {
+            // Stop if a callback acquired a swapchain lock.
+            mtl_callbacks_runner_stop(p);
+            return;
+        }
+        mtl_gpu_lock(p);
+        mtl_callbacks_collect_locked(p, false);
+        struct mtl_callback_task *t = p->deliver_head;
+        if (!t) {
+            pl_mutex_unlock(&p->callback_lock);
+            p->callback_running = false;
+            mtl_gpu_unlock(p);
+            return;
+        }
+        p->deliver_head = t->next;
+        if (!p->deliver_head)
+            p->deliver_tail = NULL;
+        t->next = NULL;
+        void (*cb)(void *) = t->callback;
+        void *priv = t->priv;
+        mtl_gpu_unlock(p);
+
+        mtl_tls_callback_owner = p;
+        cb(priv);
+        mtl_tls_callback_owner = NULL;
+        mtl_callback_task_release(t);
+    }
+}
+
+void mtl_callbacks_pump(pl_gpu gpu)
+{
+    mtl_callbacks_pump_impl(gpu, true);
+}
+
+static void mtl_callbacks_drain_all(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    for (;;) {
+        mtl_gpu_lock(p);
+        mtl_callbacks_collect_locked(p, true);
+        bool have = p->deliver_head != NULL;
+        bool running = p->callback_running;
+        mtl_gpu_unlock(p);
+        if (!have && !running)
+            return;
+        if (running) {
+            // Back off while another thread delivers callbacks.
+            usleep(100);
+            continue;
+        }
+        // Teardown drains without swapchain-lock suppression.
+        mtl_callbacks_pump_impl(gpu, false);
+    }
 }
 
 static void mtl_report_cb_error(struct pl_gpu_metal *p, uint64_t gen,
@@ -698,6 +945,7 @@ enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
                 return MTL_WAIT_TIMEOUT;
             remaining = timeout - elapsed;
         }
+        int depth = mtl_gpu_suspend(p);
         if (event.signaledValue < gen) {
             uint64_t slice_ns = remaining == UINT64_MAX
                 ? 100000000ull : PL_MIN(remaining, 100000000ull);
@@ -708,6 +956,7 @@ enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
             // generation has not published success/error yet.
             usleep(50);
         }
+        mtl_gpu_resume(p, depth);
     }
 }
 
@@ -1066,10 +1315,12 @@ void *mtl_stream_upload(pl_gpu gpu, struct mtl_stream_buf *stream,
 void mtl_gpu_destroy(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
+    if (mtl_tls_callback_owner == p)
+        return;
+    mtl_gpu_lock(p);
+    p->destroying = true;
 
-    // Complete pending work and wait for the last committed generation so
-    // deferred callbacks can release GPU-backed resources. Drain callbacks
-    // while the gpu is still valid; they may destroy wrappers that re-enter it.
+    // Wait for committed work so callbacks can release GPU resources.
     mtl_process_cb_errors(p);
     if (p->queue) {
         if (p->pending_cb && p->pending_work)
@@ -1080,7 +1331,13 @@ void mtl_gpu_destroy(pl_gpu gpu)
             mtl_wait_detached_commit(p);
     }
     mtl_wait_pending_timers(p);
-    mtl_drain_callbacks_impl(gpu, true);
+    mtl_gpu_unlock(p);
+
+    // Drain remaining callbacks while the GPU is valid and unlocked; new GPU
+    // work is rejected while destroying.
+    mtl_callbacks_drain_all(gpu);
+
+    mtl_gpu_lock(p);
 
     // Invalidate wrapper caches and release unpinned entries. Acquired wrappers
     // survive until release(), which frees them without touching the gpu.
@@ -1099,6 +1356,7 @@ void mtl_gpu_destroy(pl_gpu gpu)
         for (int a = 0; a < PL_TEX_ADDRESS_MODE_COUNT; a++) {
             if (p->samplers[s][a])
                 [(__bridge id<MTLSamplerState>) p->samplers[s][a] release];
+            p->samplers[s][a] = NULL;
         }
     }
 
@@ -1131,6 +1389,7 @@ void mtl_gpu_destroy(pl_gpu gpu)
 
     if (p->timer_counter_set)
         [(__bridge id<MTLCounterSet>) p->timer_counter_set release];
+    p->timer_counter_set = NULL;
 
     for (size_t i = 0; i < p->num_cb_states; i++)
         mtl_cb_state_release(p->cb_states[i]);
@@ -1140,15 +1399,28 @@ void mtl_gpu_destroy(pl_gpu gpu)
 
     if (p->pending_cb)
         [(__bridge id<MTLCommandBuffer>) p->pending_cb release];
+    p->pending_cb = NULL;
     if (p->sync_event)
         [(__bridge id<MTLSharedEvent>) p->sync_event release];
+    p->sync_event = NULL;
     if (p->cb_failed)
         mtl_failed_release(p->cb_failed);
+    p->cb_failed = NULL;
     if (p->queue)
         [(__bridge id<MTLCommandQueue>) p->queue release];
+    p->queue = NULL;
     if (p->device)
         [(__bridge id<MTLDevice>) p->device release];
+    p->device = NULL;
 
+    // Unlock before destroying mutexes; teardown must not race with callers.
+    pl_assert(!p->callback_running);
+    pl_assert(p->active_ops == 0);
+    mtl_gpu_unlock(p);
+    pl_mutex_destroy(&p->lock);
+    pl_mutex_destroy(&p->callback_lock);
+    pl_cond_destroy(&p->ops_cond);
+    pl_mutex_destroy(&p->ops_lock);
     pl_free((void *) gpu);
 }
 
@@ -1194,7 +1466,9 @@ static void mtl_wait_pending_timers(struct pl_gpu_metal *p)
             p->cpu_waits++;
             counted = true;
         }
+        int depth = mtl_gpu_suspend(p);
         usleep(50);
+        mtl_gpu_resume(p, depth);
     }
 }
 
@@ -1213,11 +1487,20 @@ void mtl_gpu_flush(pl_gpu gpu)
 bool mtl_gpu_recover(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
-    mtl_process_cb_errors(p);
-    if (metal_is_failed(p))
-        return false;
-    mtl_wait_all_committed(p);
-    return !metal_is_failed(p);
+    mtl_gpu_lock(p);
+    bool outer = p->lock_depth == 1;
+    bool ret = false;
+    if (!p->destroying) {
+        mtl_process_cb_errors(p);
+        if (!metal_is_failed(p)) {
+            mtl_wait_all_committed(p);
+            ret = !metal_is_failed(p);
+        }
+    }
+    mtl_gpu_unlock(p);
+    if (outer)
+        mtl_callbacks_pump(gpu);
+    return ret;
 }
 
 // Per-pass timing uses Metal timestamp counter sample buffers attached at
@@ -1852,10 +2135,15 @@ void mtl_wait_all_committed(struct pl_gpu_metal *p)
         if (p->last_committed_gen && !p->last_committed_failed) {
             enum mtl_wait_result r = metal_wait_gen_ex(p,
                 p->last_committed_gen, 1000000);
-            if (r == MTL_WAIT_DONE && p->num_cb_states > 0)
+            if (r == MTL_WAIT_DONE && p->num_cb_states > 0) {
+                int depth = mtl_gpu_suspend(p);
                 usleep(50);
+                mtl_gpu_resume(p, depth);
+            }
         } else {
+            int depth = mtl_gpu_suspend(p);
             usleep(50);
+            mtl_gpu_resume(p, depth);
         }
     }
     mtl_process_cb_errors(p);
@@ -1879,10 +2167,12 @@ static void mtl_wait_detached_commit(struct pl_gpu_metal *p)
             p->cpu_waits++;
             counted = true;
         }
+        int depth = mtl_gpu_suspend(p);
         if (ev.signaledValue < gen)
             [ev waitUntilSignaledValue:gen timeoutMS:100];
         else
             usleep(50);
+        mtl_gpu_resume(p, depth);
         mtl_process_cb_errors(p);
     }
     p->detached_commit_gen = 0;
@@ -1999,33 +2289,265 @@ bool mtl_test_cb_error_is_fatal(void *ns_error)
 {
     return mtl_cb_error_is_fatal((__bridge NSError *) ns_error);
 }
+static bool mtl_gpu_enter(struct pl_gpu_metal *p)
+{
+    mtl_gpu_lock(p);
+    return p->lock_depth == 1;
+}
 
+static void mtl_gpu_leave(pl_gpu gpu, struct pl_gpu_metal *p, bool outer)
+{
+    bool pump = outer && !p->destroying;
+    mtl_gpu_unlock(p);
+    if (pump)
+        mtl_callbacks_pump(gpu);
+}
+
+static pl_tex locked_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    pl_tex ret = p->destroying ? NULL : mtl_tex_create(gpu, params);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static void locked_tex_destroy(pl_gpu gpu, pl_tex tex)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    mtl_tex_destroy(gpu, tex);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static void locked_tex_invalidate(pl_gpu gpu, pl_tex tex)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    mtl_tex_invalidate(gpu, tex);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static void locked_tex_clear_ex(pl_gpu gpu, pl_tex tex,
+                                const union pl_clear_color color)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    if (!p->destroying)
+        mtl_tex_clear_ex(gpu, tex, color);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static void locked_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    if (!p->destroying)
+        mtl_tex_blit(gpu, params);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static bool locked_tex_upload(pl_gpu gpu,
+                              const struct pl_tex_transfer_params *params)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    bool ret = p->destroying ? false : mtl_tex_upload(gpu, params);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static bool locked_tex_download(pl_gpu gpu,
+                                const struct pl_tex_transfer_params *params)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    bool ret = p->destroying ? false : mtl_tex_download(gpu, params);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static bool locked_tex_poll(pl_gpu gpu, pl_tex tex, uint64_t timeout)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    bool ret = p->destroying ? false : mtl_tex_poll(gpu, tex, timeout);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static pl_buf locked_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    pl_buf ret = p->destroying ? NULL : mtl_buf_create(gpu, params);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static void locked_buf_destroy(pl_gpu gpu, pl_buf buf)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    mtl_buf_destroy(gpu, buf);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static void locked_buf_write(pl_gpu gpu, pl_buf buf, size_t offset,
+                             const void *data, size_t size)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    if (!p->destroying)
+        mtl_buf_write(gpu, buf, offset, data, size);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static bool locked_buf_read(pl_gpu gpu, pl_buf buf, size_t offset,
+                            void *dest, size_t size)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    bool ret = p->destroying ? false
+                             : mtl_buf_read(gpu, buf, offset, dest, size);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static void locked_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset,
+                            pl_buf src, size_t src_offset, size_t size)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    if (!p->destroying)
+        mtl_buf_copy(gpu, dst, dst_offset, src, src_offset, size);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static bool locked_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    bool ret = p->destroying ? false : mtl_buf_poll(gpu, buf, timeout);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static int locked_desc_namespace(pl_gpu gpu, enum pl_desc_type type)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    int ret = mtl_desc_namespace(gpu, type);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static pl_pass locked_pass_create(pl_gpu gpu,
+                                  const struct pl_pass_params *params)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    pl_pass ret = p->destroying ? NULL : mtl_pass_create(gpu, params);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static void locked_pass_destroy(pl_gpu gpu, pl_pass pass)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    mtl_pass_destroy(gpu, pass);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static void locked_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    if (!p->destroying)
+        mtl_pass_run(gpu, params);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static pl_timer locked_timer_create(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    pl_timer ret = p->destroying ? NULL : mtl_timer_create(gpu);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static void locked_timer_destroy(pl_gpu gpu, pl_timer timer)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    mtl_timer_destroy(gpu, timer);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static uint64_t locked_timer_query(pl_gpu gpu, pl_timer timer)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    uint64_t ret = mtl_timer_query(gpu, timer);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
+
+static void locked_gpu_flush(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    if (!p->destroying)
+        mtl_gpu_flush(gpu);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static void locked_gpu_finish(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    if (!p->destroying)
+        mtl_gpu_finish(gpu);
+    mtl_gpu_leave(gpu, p, outer);
+}
+
+static bool locked_gpu_is_failed(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool outer = mtl_gpu_enter(p);
+    bool ret = mtl_gpu_is_failed(gpu);
+    mtl_gpu_leave(gpu, p, outer);
+    return ret;
+}
 static const struct pl_gpu_fns pl_fns_metal = {
     .destroy        = mtl_gpu_destroy,
-    .tex_create     = mtl_tex_create,
-    .tex_destroy    = mtl_tex_destroy,
-    .tex_invalidate = mtl_tex_invalidate,
-    .tex_clear_ex   = mtl_tex_clear_ex,
-    .tex_blit       = mtl_tex_blit,
-    .tex_upload     = mtl_tex_upload,
-    .tex_download   = mtl_tex_download,
-    .tex_poll       = mtl_tex_poll,
-    .buf_create     = mtl_buf_create,
-    .buf_destroy    = mtl_buf_destroy,
-    .buf_write      = mtl_buf_write,
-    .buf_read       = mtl_buf_read,
-    .buf_copy       = mtl_buf_copy,
-    .buf_poll       = mtl_buf_poll,
-    .desc_namespace = mtl_desc_namespace,
-    .pass_create    = mtl_pass_create,
-    .pass_destroy   = mtl_pass_destroy,
-    .pass_run       = mtl_pass_run,
-    .timer_create   = mtl_timer_create,
-    .timer_destroy  = mtl_timer_destroy,
-    .timer_query    = mtl_timer_query,
-    .gpu_flush      = mtl_gpu_flush,
-    .gpu_finish     = mtl_gpu_finish,
-    .gpu_is_failed  = mtl_gpu_is_failed,
+    .destroy_begin  = mtl_gpu_destroy_begin,
+    .tex_create     = locked_tex_create,
+    .tex_destroy    = locked_tex_destroy,
+    .tex_invalidate = locked_tex_invalidate,
+    .tex_clear_ex   = locked_tex_clear_ex,
+    .tex_blit       = locked_tex_blit,
+    .tex_upload     = locked_tex_upload,
+    .tex_download   = locked_tex_download,
+    .tex_poll       = locked_tex_poll,
+    .buf_create     = locked_buf_create,
+    .buf_destroy    = locked_buf_destroy,
+    .buf_write      = locked_buf_write,
+    .buf_read       = locked_buf_read,
+    .buf_copy       = locked_buf_copy,
+    .buf_poll       = locked_buf_poll,
+    .desc_namespace = locked_desc_namespace,
+    .pass_create    = locked_pass_create,
+    .pass_destroy   = locked_pass_destroy,
+    .pass_run       = locked_pass_run,
+    .timer_create   = locked_timer_create,
+    .timer_destroy  = locked_timer_destroy,
+    .timer_query    = locked_timer_query,
+    .gpu_flush      = locked_gpu_flush,
+    .gpu_finish     = locked_gpu_finish,
+    .gpu_is_failed  = locked_gpu_is_failed,
 };
 
 pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
@@ -2059,6 +2581,12 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
         p->impl = pl_fns_metal;
         p->log = log;
         atomic_flag_clear(&p->timer_pool_lock);
+        pl_mutex_init_type(&p->lock, PL_MUTEX_RECURSIVE);
+        pl_mutex_init(&p->callback_lock);
+        pl_mutex_init(&p->ops_lock);
+        pl_assert(!pl_cond_init(&p->ops_cond));
+        p->lock_depth = 0;
+        p->active_ops = 0;
 
         [dev retain]; // gpu owns its own reference
         p->device = (__bridge void *) dev;
@@ -2170,7 +2698,7 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
         size_t max_texel = mtl_max_texel_size();
         size_t max_ubo = PL_MIN(max_buf, (size_t) (64 * 1024));
         gpu->limits = (struct pl_gpu_limits) {
-            .thread_safe = false,
+            .thread_safe = true,
             .callbacks = true,
             .max_buf_size = max_buf,
             .max_ubo_size = max_ubo,

@@ -92,7 +92,7 @@ static const char *fx_mode_name(MTLFXSpatialScalerColorProcessingMode mode)
     }
 }
 
-pl_metal_fx pl_metal_fx_create(pl_metal metal,
+static pl_metal_fx mtl_metal_fx_create_impl(pl_metal metal,
                                const struct pl_metal_fx_params *params)
 {
     if (!metal || !metal->gpu) {
@@ -134,9 +134,18 @@ pl_metal_fx pl_metal_fx_create(pl_metal metal,
     MTLFXSpatialScalerColorProcessingMode mode =
         fx_color_mode(&params->color, output_pf);
 
+    struct pl_gpu_metal *gp = PL_PRIV(gpu);
+    mtl_gpu_lock(gp);
+    bool destroying = gp->destroying;
+    id<MTLDevice> dev = mtl_device(gpu);
+    mtl_gpu_unlock(gp);
+    if (destroying) {
+        pl_err(log, "MetalFX: GPU is being destroyed");
+        return NULL;
+    }
+
     @autoreleasepool {
         if (@available(macOS 13.0, *)) {
-            id<MTLDevice> dev = mtl_device(gpu);
             if (!dev ||
                 ![MTLFXSpatialScalerDescriptor supportsDevice:dev])
             {
@@ -188,6 +197,16 @@ pl_metal_fx pl_metal_fx_create(pl_metal metal,
             fx->output_usage = (uint64_t) scaler.outputTextureUsage;
             scaler.inputContentWidth = (NSUInteger) params->input_w;
             scaler.inputContentHeight = (NSUInteger) params->input_h;
+
+            mtl_gpu_lock(gp);
+            if (gp->destroying) {
+                mtl_gpu_unlock(gp);
+                [scaler release];
+                pl_free(fx);
+                return NULL;
+            }
+            gp->num_fx++;
+            mtl_gpu_unlock(gp);
             return fx;
         }
 
@@ -196,12 +215,39 @@ pl_metal_fx pl_metal_fx_create(pl_metal metal,
     }
 }
 
+pl_metal_fx pl_metal_fx_create(pl_metal metal,
+                               const struct pl_metal_fx_params *params)
+{
+    if (!metal || !metal->gpu) {
+        pl_err(NULL, "MetalFX: invalid Metal context");
+        return NULL;
+    }
+    pl_gpu gpu = metal->gpu;
+    if (!mtl_gpu_op_begin(gpu)) {
+        pl_err(gpu->log, "MetalFX: GPU is being destroyed");
+        return NULL;
+    }
+    pl_metal_fx fx = mtl_metal_fx_create_impl(metal, params);
+    mtl_gpu_op_end(gpu);
+    return fx;
+}
+
 void pl_metal_fx_destroy(pl_metal_fx *pfx)
 {
     if (!pfx || !*pfx)
         return;
 
     pl_metal_fx fx = *pfx;
+    struct pl_gpu_metal *p = (fx->metal && fx->metal->gpu)
+                             ? PL_PRIV(fx->metal->gpu) : NULL;
+    pl_gpu gpu = fx->metal ? fx->metal->gpu : NULL;
+    bool outer = false;
+    if (p) {
+        mtl_gpu_lock(p);
+        outer = p->lock_depth == 1 && !p->destroying;
+        pl_assert(p->num_fx > 0);
+        p->num_fx--;
+    }
     if (fx->scaler) {
         @autoreleasepool {
             id<MTLFXSpatialScaler> scaler =
@@ -215,16 +261,16 @@ void pl_metal_fx_destroy(pl_metal_fx *pfx)
     }
     pl_free(fx);
     *pfx = NULL;
+    if (p) {
+        mtl_gpu_unlock(p);
+        if (outer)
+            mtl_callbacks_pump(gpu);
+    }
 }
 
-bool pl_metal_fx_upscale(pl_metal_fx fx, pl_gpu gpu, pl_tex src, pl_tex dst)
+static bool mtl_fx_upscale_locked(pl_metal_fx fx, pl_gpu gpu,
+                                  pl_tex src, pl_tex dst)
 {
-    if (!fx || !gpu || !src || !dst) {
-        if (fx)
-            pl_err(fx->log, "MetalFX: invalid upscale arguments");
-        return false;
-    }
-
     if (pl_metal_get(gpu) != fx->metal) {
         pl_err(fx->log, "MetalFX: gpu does not belong to the scaler's Metal "
                "context");
@@ -323,4 +369,30 @@ bool pl_metal_fx_upscale(pl_metal_fx fx, pl_gpu gpu, pl_tex src, pl_tex dst)
     metal_stamp_tex(p, src);
     metal_stamp_tex(p, dst);
     return true;
+}
+
+bool pl_metal_fx_upscale(pl_metal_fx fx, pl_gpu gpu, pl_tex src, pl_tex dst)
+{
+    if (!fx || !gpu || !src || !dst) {
+        if (fx)
+            pl_err(fx->log, "MetalFX: invalid upscale arguments");
+        return false;
+    }
+
+    // Reject non-Metal backends before touching private data.
+    if (pl_metal_get(gpu) != fx->metal) {
+        pl_err(fx->log, "MetalFX: gpu does not belong to the scaler's Metal "
+               "context");
+        return false;
+    }
+
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_gpu_lock(p);
+    bool outer = p->lock_depth == 1;
+    bool ret = p->destroying ? false
+                             : mtl_fx_upscale_locked(fx, gpu, src, dst);
+    mtl_gpu_unlock(p);
+    if (outer)
+        mtl_callbacks_pump(gpu);
+    return ret;
 }

@@ -20,14 +20,20 @@
 
 #define require(expr) pl_require(gpu, expr)
 
-void pl_gpu_destroy(pl_gpu gpu)
+bool pl_gpu_destroy(pl_gpu gpu)
 {
     if (!gpu)
-        return;
+        return true;
 
     struct pl_gpu_fns *impl = PL_PRIV(gpu);
+    if (impl->destroy_begin && !impl->destroy_begin(gpu)) {
+        PL_ERR(gpu, "Cannot destroy GPU object (callback/active frame/"
+               "live dependents/destruction in progress)");
+        return false;
+    }
     pl_dispatch_destroy(&impl->dp);
     impl->destroy(gpu);
+    return true;
 }
 
 pl_dispatch pl_gpu_dispatch(pl_gpu gpu)

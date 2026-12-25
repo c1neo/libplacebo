@@ -10,6 +10,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -23,6 +24,7 @@
 #include "metal/swapchain.h"
 #include "shaders.h"
 #include <libplacebo/dispatch.h>
+#include <libplacebo/dummy.h>
 #include <libplacebo/metal.h>
 
 static void metal_queue_param_test(pl_log log, pl_metal metal)
@@ -1592,6 +1594,18 @@ static void metal_fx_tests(pl_gpu gpu)
         pl_tex_destroy(gpu, &src);
         return;
     }
+
+    // Non-Metal GPU rejected before private-data access.
+    pl_gpu dummy = pl_gpu_dummy_create(gpu->log, NULL);
+    if (dummy) {
+        REQUIRE(!pl_metal_fx_upscale(fx, dummy, src, dst));
+        pl_gpu_dummy_destroy(&dummy);
+    }
+
+    // Parent destruction rejected while scaler is alive.
+    pl_metal parent = pl_metal_get(gpu);
+    pl_metal_destroy(&parent);
+    REQUIRE(parent == pl_metal_get(gpu));
 
     if (!pl_metal_fx_upscale(fx, gpu, src, dst)) {
         printf("metal: MetalFX upscale unsupported - skipping\n");
@@ -6756,6 +6770,1476 @@ static void metal_archive_safety_tests(pl_log log)
     printf("metal: archive safety/security tests ok\n");
 }
 
+static void metal_partial_init_destroy_test(void)
+{
+    // Init-error teardown: destroy must unlock initialized locks first.
+    struct pl_gpu_t *gpu = pl_zalloc_obj(NULL, gpu, struct pl_gpu_metal);
+    REQUIRE(gpu);
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    pl_mutex_init_type(&p->lock, PL_MUTEX_RECURSIVE);
+    pl_mutex_init(&p->callback_lock);
+    pl_mutex_init(&p->ops_lock);
+    pl_assert(!pl_cond_init(&p->ops_cond));
+    p->lock_depth = 0;
+    p->active_ops = 0;
+    mtl_gpu_destroy(gpu);
+    printf("metal: partial-init destroy path ok\n");
+}
+
+// ---- thread-safety regression tests ---------------------------------------
+
+#define METAL_TEST_THREADS 4
+
+struct metal_mt_cb {
+    pl_gpu gpu;
+    _Atomic int expected;
+    _Atomic int calls;
+    _Atomic int active;
+    _Atomic int overlaps;
+    _Atomic int errors;
+};
+
+static void metal_mt_callback(void *priv)
+{
+    struct metal_mt_cb *cb = priv;
+    if (atomic_fetch_add_explicit(&cb->active, 1, memory_order_acq_rel) != 0)
+        atomic_fetch_add_explicit(&cb->overlaps, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&cb->calls, 1, memory_order_relaxed);
+    // Callbacks run outside the GPU lock; re-enter the API.
+    pl_buf tmp = pl_buf_create(cb->gpu, pl_buf_params(
+        .size = 16, .host_writable = true, .host_readable = true));
+    if (!tmp || pl_gpu_is_failed(cb->gpu))
+        atomic_fetch_add_explicit(&cb->errors, 1, memory_order_relaxed);
+    if (tmp)
+        pl_buf_destroy(cb->gpu, &tmp);
+    sched_yield();
+    atomic_fetch_sub_explicit(&cb->active, 1, memory_order_acq_rel);
+}
+
+struct metal_resource_args {
+    pl_gpu gpu;
+    int id;
+    int iters;
+    struct metal_mt_cb *cb;
+    _Atomic int *errors;
+};
+
+static void *metal_resource_worker(void *arg)
+{
+    struct metal_resource_args *a = arg;
+    pl_fmt rgba8 = pl_find_named_fmt(a->gpu, "rgba8");
+    enum { W = 8, H = 8, SIZE = W * H * 4 };
+
+    for (int it = 0; it < a->iters; it++) {
+        uint8_t src[SIZE], dst[SIZE];
+        for (int i = 0; i < SIZE; i++)
+            src[i] = (uint8_t) (a->id * 37 + it * 13 + i * 7);
+
+        pl_tex tex = pl_tex_create(a->gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .blit_src = true));
+        pl_tex dst_tex = pl_tex_create(a->gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_readable = true, .blit_dst = true));
+        pl_buf buf = pl_buf_create(a->gpu, pl_buf_params(
+            .size = SIZE, .host_writable = true, .host_readable = true));
+
+        bool ok = tex && dst_tex && buf;
+        if (ok) {
+            pl_buf_write(a->gpu, buf, 0, src, SIZE);
+            ok = pl_tex_upload(a->gpu, pl_tex_transfer_params(
+                .tex = tex, .buf = buf,
+                .callback = metal_mt_callback, .priv = a->cb));
+            if (ok)
+                atomic_fetch_add_explicit(&a->cb->expected, 1,
+                                          memory_order_relaxed);
+            // Destroy source while callback is pending.
+            pl_buf_destroy(a->gpu, &buf);
+
+            pl_tex_blit(a->gpu, pl_tex_blit_params(
+                .src = tex, .dst = dst_tex,
+                .src_rc = {0, 0, 0, W, H, 1},
+                .dst_rc = {0, 0, 0, W, H, 1}));
+
+            if (it & 1)
+                pl_gpu_flush(a->gpu);
+            (void) pl_tex_poll(a->gpu, dst_tex, 0);
+
+            memset(dst, 0, sizeof(dst));
+            bool got = pl_tex_download(a->gpu, pl_tex_transfer_params(
+                .tex = dst_tex, .ptr = dst));
+            if (!got || memcmp(src, dst, sizeof(src)) != 0)
+                ok = false;
+        }
+        if (!ok)
+            atomic_fetch_add_explicit(a->errors, 1, memory_order_relaxed);
+        if (tex)
+            pl_tex_destroy(a->gpu, &tex);
+        if (dst_tex)
+            pl_tex_destroy(a->gpu, &dst_tex);
+        if (buf)
+            pl_buf_destroy(a->gpu, &buf);
+    }
+    return NULL;
+}
+
+struct metal_pass_args {
+    pl_gpu gpu;
+    pl_pass pass;
+    pl_timer shared_timer;
+    int id;
+    int iters;
+    _Atomic int *errors;
+};
+
+static void *metal_pass_worker(void *arg)
+{
+    struct metal_pass_args *a = arg;
+    static const float verts[6] = { -1, -1, 3, -1, -1, 3 };
+    pl_fmt rgba8 = pl_find_named_fmt(a->gpu, "rgba8");
+    enum { W = 8, H = 8 };
+
+    for (int it = 0; it < a->iters; it++) {
+        pl_tex target = pl_tex_create(a->gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .renderable = true, .host_readable = true));
+        pl_timer local = (it & 1) ? pl_timer_create(a->gpu) : NULL;
+        bool ok = target && (!(it & 1) || local);
+        if (ok) {
+            pl_pass_run(a->gpu, pl_pass_run_params(
+                .pass = a->pass,
+                .target = target,
+                .vertex_count = 3,
+                .vertex_data = verts,
+                .viewport = {0, 0, W, H},
+                .scissors = {0, 0, W, H},
+                .timer = (it & 1) ? local : a->shared_timer));
+            // Destroy local timers in flight; query shared timer concurrently.
+            if (it & 1)
+                pl_timer_destroy(a->gpu, &local);
+            else
+                (void) pl_timer_query(a->gpu, a->shared_timer);
+            if (!(it % 3))
+                pl_gpu_flush(a->gpu);
+
+            uint8_t px[W * H * 4];
+            bool got = pl_tex_download(a->gpu, pl_tex_transfer_params(
+                .tex = target, .ptr = px));
+            if (!got ||
+                abs((int) px[0] - 64) > 2 || abs((int) px[1] - 128) > 2 ||
+                abs((int) px[2] - 191) > 2 || px[3] != 255)
+            {
+                ok = false;
+            }
+        }
+        if (!ok)
+            atomic_fetch_add_explicit(a->errors, 1, memory_order_relaxed);
+        if (local)
+            pl_timer_destroy(a->gpu, &local);
+        if (target)
+            pl_tex_destroy(a->gpu, &target);
+    }
+    return NULL;
+}
+
+struct metal_sw_render_args {
+    pl_swapchain sw;
+    pl_gpu gpu;
+    int iters;
+    _Atomic int *frames;
+    _Atomic int *errors;
+};
+
+static void *metal_sw_render_worker(void *arg)
+{
+    struct metal_sw_render_args *a = arg;
+    for (int i = 0; i < a->iters; i++) {
+        struct pl_swapchain_frame frame;
+        if (!pl_swapchain_start_frame(a->sw, &frame)) {
+            sched_yield();
+            continue;
+        }
+        pl_tex_clear(a->gpu, frame.fbo, (float[4]) {0.1f, 0.2f, 0.3f, 1.0f});
+        if (!pl_swapchain_submit_frame(a->sw)) {
+            atomic_fetch_add_explicit(a->errors, 1, memory_order_relaxed);
+            continue;
+        }
+        pl_swapchain_swap_buffers(a->sw);
+        atomic_fetch_add_explicit(a->frames, 1, memory_order_relaxed);
+    }
+    return NULL;
+}
+
+struct metal_sw_hint_args {
+    pl_swapchain sw;
+    int depth;
+    int iters;
+    _Atomic int *errors;
+};
+
+static void *metal_sw_hint_worker(void *arg)
+{
+    struct metal_sw_hint_args *a = arg;
+    for (int i = 0; i < a->iters; i++) {
+        struct pl_color_space cs = (i & 1)
+            ? pl_color_space_srgb
+            : (struct pl_color_space) {
+                .primaries = PL_COLOR_PRIM_DISPLAY_P3,
+                .transfer = PL_COLOR_TRC_SRGB,
+            };
+        pl_swapchain_colorspace_hint(a->sw, &cs);
+        if (pl_swapchain_latency(a->sw) != a->depth)
+            atomic_fetch_add_explicit(a->errors, 1, memory_order_relaxed);
+        sched_yield();
+    }
+    return NULL;
+}
+
+static void metal_thread_safety_tests(pl_gpu gpu, pl_metal metal)
+{
+    REQUIRE(gpu->limits.thread_safe);
+
+    // Concurrent resources, transfers, callbacks and destroy ordering.
+    {
+        struct metal_mt_cb cb = { .gpu = gpu };
+        _Atomic int errors = 0;
+        pthread_t th[METAL_TEST_THREADS];
+        struct metal_resource_args args[METAL_TEST_THREADS];
+        for (int i = 0; i < METAL_TEST_THREADS; i++) {
+            args[i] = (struct metal_resource_args) {
+                .gpu = gpu, .id = i, .iters = 4,
+                .cb = &cb, .errors = &errors,
+            };
+            REQUIRE(!pthread_create(&th[i], NULL, metal_resource_worker,
+                                    &args[i]));
+        }
+        for (int i = 0; i < METAL_TEST_THREADS; i++)
+            REQUIRE(!pthread_join(th[i], NULL));
+        pl_gpu_finish(gpu);
+        REQUIRE(atomic_load(&errors) == 0);
+        REQUIRE(atomic_load(&cb.expected) == METAL_TEST_THREADS * 4);
+        REQUIRE(atomic_load(&cb.calls) == atomic_load(&cb.expected));
+        REQUIRE(atomic_load(&cb.overlaps) == 0);
+        REQUIRE(atomic_load(&cb.errors) == 0);
+        printf("metal: concurrent resource/callback stress ok\n");
+    }
+
+    // Concurrent pass runs and timer lifecycle.
+    {
+        pl_pass pass = metal_simple_pass(gpu);
+        REQUIRE(pass);
+        pl_timer shared_timer = pl_timer_create(gpu);
+        REQUIRE(shared_timer);
+        _Atomic int errors = 0;
+        pthread_t th[METAL_TEST_THREADS];
+        struct metal_pass_args args[METAL_TEST_THREADS];
+        for (int i = 0; i < METAL_TEST_THREADS; i++) {
+            args[i] = (struct metal_pass_args) {
+                .gpu = gpu, .pass = pass, .shared_timer = shared_timer,
+                .id = i, .iters = 4, .errors = &errors,
+            };
+            REQUIRE(!pthread_create(&th[i], NULL, metal_pass_worker,
+                                    &args[i]));
+        }
+        for (int i = 0; i < METAL_TEST_THREADS; i++)
+            REQUIRE(!pthread_join(th[i], NULL));
+        pl_gpu_finish(gpu);
+        REQUIRE(atomic_load(&errors) == 0);
+        REQUIRE(metal_wait_timer(gpu, shared_timer) > 0);
+        while (pl_timer_query(gpu, shared_timer))
+            ;
+        pl_timer_destroy(gpu, &shared_timer);
+        pl_pass_destroy(gpu, &pass);
+        printf("metal: concurrent pass/timer stress ok\n");
+    }
+
+    // Concurrent swapchain presentation and config queries.
+    {
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.drawableSize = CGSizeMake(32, 32);
+        pl_swapchain sw = pl_metal_create_swapchain(metal,
+            pl_metal_swapchain_params(
+                .layer = (__bridge void *) layer,
+                .swapchain_depth = 2));
+        REQUIRE(sw);
+
+        _Atomic int frames = 0, errors = 0;
+        pthread_t render_th, hint_th, hint2_th;
+        struct metal_sw_render_args rargs = {
+            .sw = sw, .gpu = gpu, .iters = 8,
+            .frames = &frames, .errors = &errors,
+        };
+        struct metal_sw_hint_args hargs = {
+            .sw = sw, .depth = 2, .iters = 64, .errors = &errors,
+        };
+        REQUIRE(!pthread_create(&render_th, NULL,
+                                metal_sw_render_worker, &rargs));
+        REQUIRE(!pthread_create(&hint_th, NULL,
+                                metal_sw_hint_worker, &hargs));
+        REQUIRE(!pthread_create(&hint2_th, NULL,
+                                metal_sw_hint_worker, &hargs));
+        REQUIRE(!pthread_join(render_th, NULL));
+        REQUIRE(!pthread_join(hint_th, NULL));
+        REQUIRE(!pthread_join(hint2_th, NULL));
+        REQUIRE(atomic_load(&errors) == 0);
+        pl_swapchain_destroy(&sw);
+        printf("metal: concurrent swapchain stress ok (%d frames)\n",
+               atomic_load(&frames));
+    }
+}
+
+
+// ---- callback/teardown/swapchain regression tests -------------------------
+
+static bool metal_wait_flag(pthread_mutex_t *mu, pthread_cond_t *cv,
+                            _Atomic int *flag, int timeout_ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long) (timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(mu);
+    while (!atomic_load_explicit(flag, memory_order_acquire)) {
+        if (pthread_cond_timedwait(cv, mu, &ts) == ETIMEDOUT)
+            break;
+    }
+    bool ok = atomic_load_explicit(flag, memory_order_acquire);
+    pthread_mutex_unlock(mu);
+    return ok;
+}
+
+static void metal_signal_flag(pthread_mutex_t *mu, pthread_cond_t *cv,
+                              _Atomic int *flag)
+{
+    pthread_mutex_lock(mu);
+    atomic_store_explicit(flag, 1, memory_order_release);
+    pthread_cond_broadcast(cv);
+    pthread_mutex_unlock(mu);
+}
+
+struct metal_blocking_cb {
+    pl_gpu gpu;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    _Atomic int callback_started;
+    _Atomic int callback_done;
+    _Atomic int worker_done;
+    _Atomic int errors;
+};
+
+static void metal_blocking_cb_cb(void *priv)
+{
+    struct metal_blocking_cb *c = priv;
+    metal_signal_flag(&c->mu, &c->cv, &c->callback_started);
+    if (!metal_wait_flag(&c->mu, &c->cv, &c->worker_done, 5000))
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    atomic_store_explicit(&c->callback_done, 1, memory_order_release);
+}
+
+static void *metal_gpu_worker(void *arg)
+{
+    struct metal_blocking_cb *c = arg;
+    if (!metal_wait_flag(&c->mu, &c->cv, &c->callback_started, 5000)) {
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+        return NULL;
+    }
+
+    pl_buf buf = pl_buf_create(c->gpu, pl_buf_params(
+        .size = 32, .host_writable = true, .host_readable = true));
+    bool ok = buf != NULL;
+    uint32_t in[8], out[8];
+    for (int i = 0; i < 8; i++)
+        in[i] = (uint32_t) (i * 17 + 3);
+    if (ok) {
+        pl_buf_write(c->gpu, buf, 0, in, sizeof(in));
+        memset(out, 0, sizeof(out));
+        ok = pl_buf_read(c->gpu, buf, 0, out, sizeof(out)) &&
+             memcmp(in, out, sizeof(in)) == 0;
+        pl_buf_destroy(c->gpu, &buf);
+    }
+    pl_gpu_flush(c->gpu);
+    if (!ok)
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    metal_signal_flag(&c->mu, &c->cv, &c->worker_done);
+    return NULL;
+}
+
+static void metal_callback_blocking_test(pl_gpu gpu)
+{
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 8, .h = 8, .format = rgba8, .host_writable = true,
+    ));
+    REQUIRE(tex);
+    uint8_t src[8 * 8 * 4];
+    for (int i = 0; i < (int) sizeof(src); i++)
+        src[i] = (uint8_t) i;
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(src), .host_writable = true,
+    ));
+    REQUIRE(buf);
+    pl_buf_write(gpu, buf, 0, src, sizeof(src));
+
+    struct metal_blocking_cb c = {
+        .gpu = gpu,
+        .mu = PTHREAD_MUTEX_INITIALIZER,
+        .cv = PTHREAD_COND_INITIALIZER,
+    };
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex, .buf = buf,
+        .callback = metal_blocking_cb_cb, .priv = &c,
+    )));
+    pl_buf_destroy(gpu, &buf);
+
+    pthread_t worker;
+    REQUIRE(!pthread_create(&worker, NULL, metal_gpu_worker, &c));
+    pl_gpu_finish(gpu);
+    REQUIRE(!pthread_join(worker, NULL));
+
+    REQUIRE(atomic_load(&c.callback_started) == 1);
+    REQUIRE(atomic_load(&c.callback_done) == 1);
+    REQUIRE(atomic_load(&c.worker_done) == 1);
+    REQUIRE(atomic_load(&c.errors) == 0);
+    REQUIRE(metal_wait_flag(&c.mu, &c.cv, &c.callback_done, 1000));
+    pthread_cond_destroy(&c.cv);
+    pthread_mutex_destroy(&c.mu);
+    pl_tex_destroy(gpu, &tex);
+    printf("metal: callback blocking on concurrent GPU work ok\n");
+}
+
+struct metal_reentry_ctx {
+    pl_gpu gpu;
+    pl_swapchain sw;
+    pl_metal metal;
+    _Atomic int calls;
+    _Atomic int errors;
+};
+
+static void metal_reentry_cb(void *priv)
+{
+    struct metal_reentry_ctx *c = priv;
+    atomic_fetch_add_explicit(&c->calls, 1, memory_order_relaxed);
+
+    // Re-enter GPU work, flush and finish.
+    pl_buf buf = pl_buf_create(c->gpu, pl_buf_params(
+        .size = 16, .host_writable = true, .host_readable = true));
+    if (!buf) {
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    } else {
+        uint32_t in[4] = { 1, 2, 3, 4 }, out[4] = { 0 };
+        pl_buf_write(c->gpu, buf, 0, in, sizeof(in));
+        if (!pl_buf_read(c->gpu, buf, 0, out, sizeof(out)) ||
+            memcmp(in, out, sizeof(in)) != 0)
+        {
+            atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+        }
+        pl_buf_destroy(c->gpu, &buf);
+    }
+    pl_gpu_flush(c->gpu);
+    pl_gpu_finish(c->gpu);
+
+    // Re-enter swapchain API.
+    if (pl_swapchain_latency(c->sw) != 2)
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    struct pl_color_space cs = pl_color_space_srgb;
+    pl_swapchain_colorspace_hint(c->sw, &cs);
+
+    // Destruction is rejected; objects stay valid.
+    pl_metal mcopy = c->metal;
+    pl_metal_destroy(&mcopy);
+    if (mcopy != c->metal)
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    pl_gpu_destroy(c->gpu);
+    if (pl_gpu_is_failed(c->gpu) ||
+        pl_find_named_fmt(c->gpu, "rgba8") == NULL)
+    {
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    }
+
+    // API remains usable after rejected destruction.
+    pl_buf again = pl_buf_create(c->gpu, pl_buf_params(
+        .size = 8, .host_writable = true));
+    if (!again) {
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    } else {
+        pl_buf_destroy(c->gpu, &again);
+    }
+}
+
+static void metal_callback_reentry_test(pl_gpu gpu, pl_metal metal)
+{
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 8, .h = 8, .format = rgba8,
+        .host_writable = true, .host_readable = true,
+    ));
+    REQUIRE(tex);
+
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.drawableSize = CGSizeMake(16, 16);
+    pl_swapchain sw = pl_metal_create_swapchain(metal,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) layer,
+            .swapchain_depth = 2));
+    REQUIRE(sw);
+
+    struct metal_reentry_ctx c = {
+        .gpu = gpu, .sw = sw, .metal = metal,
+    };
+    uint8_t src[8 * 8 * 4], dst[8 * 8 * 4] = { 0 };
+    for (int i = 0; i < (int) sizeof(src); i++)
+        src[i] = (uint8_t) (i * 5 + 1);
+
+    // Synchronous pointer upload callback.
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = src,
+        .callback = metal_reentry_cb, .priv = &c,
+    )));
+    REQUIRE(atomic_load(&c.calls) == 1);
+
+    // Pointer download callback is deferred.
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = dst,
+        .callback = metal_reentry_cb, .priv = &c,
+    )));
+    pl_gpu_finish(gpu);
+    REQUIRE(atomic_load(&c.calls) == 2);
+    REQUIRE_MEMEQ(src, dst, sizeof(src));
+    REQUIRE(atomic_load(&c.errors) == 0);
+
+    pl_swapchain_destroy(&sw);
+    pl_tex_destroy(gpu, &tex);
+    printf("metal: callback GPU/finish/swapchain/destroy reentry ok\n");
+}
+
+struct metal_teardown_ctx {
+    pl_gpu gpu;
+    pl_metal metal;
+    pl_tex tex;
+    _Atomic int calls;
+    _Atomic int rejected_work;
+    _Atomic int rejected_destroy;
+    _Atomic int errors;
+};
+
+static void metal_teardown_cb(void *priv)
+{
+    struct metal_teardown_ctx *c = priv;
+    atomic_fetch_add_explicit(&c->calls, 1, memory_order_relaxed);
+
+    // New GPU work is rejected during teardown.
+    pl_buf buf = pl_buf_create(c->gpu, pl_buf_params(
+        .size = 16, .host_writable = true));
+    if (buf) {
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+        pl_buf_destroy(c->gpu, &buf);
+    } else {
+        atomic_fetch_add_explicit(&c->rejected_work, 1, memory_order_relaxed);
+    }
+    pl_tex tex = pl_tex_create(c->gpu, pl_tex_params(
+        .w = 4, .h = 4, .format = pl_find_named_fmt(c->gpu, "rgba8"),
+        .host_writable = true));
+    if (tex) {
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+        pl_tex_destroy(c->gpu, &tex);
+    } else {
+        atomic_fetch_add_explicit(&c->rejected_work, 1, memory_order_relaxed);
+    }
+    uint8_t pixels[4 * 4 * 4] = { 0 };
+    if (pl_tex_upload(c->gpu, pl_tex_transfer_params(
+            .tex = c->tex, .ptr = pixels,
+            .callback = metal_teardown_cb, .priv = c)))
+    {
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&c->rejected_work, 1, memory_order_relaxed);
+    }
+    pl_gpu_flush(c->gpu);
+    pl_gpu_finish(c->gpu);
+
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.drawableSize = CGSizeMake(16, 16);
+    pl_swapchain sw = pl_metal_create_swapchain(c->metal,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) layer,
+            .swapchain_depth = 2));
+    if (sw) {
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+        pl_swapchain_destroy(&sw);
+    } else {
+        atomic_fetch_add_explicit(&c->rejected_work, 1, memory_order_relaxed);
+    }
+    pl_fmt fx_fmt = pl_find_named_fmt(c->gpu, "rgba16hf");
+    pl_metal_fx fx = fx_fmt ? pl_metal_fx_create(c->metal,
+        pl_metal_fx_params(
+            .input_w = 16, .input_h = 16,
+            .output_w = 16, .output_h = 16,
+            .input_format = fx_fmt, .output_format = fx_fmt,
+        )) : NULL;
+    if (fx) {
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+        pl_metal_fx_destroy(&fx);
+    } else {
+        atomic_fetch_add_explicit(&c->rejected_work, 1, memory_order_relaxed);
+    }
+
+    // Destroy attempts from teardown callback are rejected.
+    pl_metal mcopy = c->metal;
+    pl_metal_destroy(&mcopy);
+    if (mcopy == c->metal)
+        atomic_fetch_add_explicit(&c->rejected_destroy, 1, memory_order_relaxed);
+    else
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    pl_gpu_destroy(c->gpu);
+}
+
+static void metal_teardown_reentry_test(pl_log log)
+{
+    pl_metal m = pl_metal_create(log, NULL);
+    if (!m) {
+        printf("metal: no Metal device for teardown reentry test - skipping\n");
+        return;
+    }
+    pl_gpu gpu = m->gpu;
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 8, .h = 8, .format = rgba8, .host_writable = true,
+    ));
+    REQUIRE(tex);
+    uint8_t src[8 * 8 * 4] = { 0 };
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(src), .host_writable = true,
+    ));
+    REQUIRE(buf);
+    pl_buf_write(gpu, buf, 0, src, sizeof(src));
+
+    struct metal_teardown_ctx c = {
+        .gpu = gpu, .metal = m, .tex = tex,
+    };
+    // Leave work pending to drain during pl_metal_destroy().
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex, .buf = buf,
+        .callback = metal_teardown_cb, .priv = &c,
+    )));
+    pl_buf_destroy(gpu, &buf);
+
+    pl_metal_destroy(&m);
+    REQUIRE(m == NULL);
+    REQUIRE(atomic_load(&c.calls) == 1);
+    REQUIRE(atomic_load(&c.rejected_work) == 5);
+    REQUIRE(atomic_load(&c.rejected_destroy) == 1);
+    REQUIRE(atomic_load(&c.errors) == 0);
+    printf("metal: teardown callback work/destroy rejection ok\n");
+}
+
+struct metal_sw_resize_args {
+    pl_swapchain sw;
+    int req_w, req_h;
+    _Atomic int started;
+    _Atomic int done;
+    _Atomic int ok;
+    _Atomic int out_w, out_h;
+};
+
+static void *metal_sw_resize_worker(void *arg)
+{
+    struct metal_sw_resize_args *a = arg;
+    atomic_store_explicit(&a->started, 1, memory_order_release);
+    int w = a->req_w, h = a->req_h;
+    bool ok = pl_swapchain_resize(a->sw, &w, &h);
+    atomic_store(&a->out_w, w);
+    atomic_store(&a->out_h, h);
+    atomic_store_explicit(&a->ok, ok, memory_order_relaxed);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+
+struct metal_sw_block_args {
+    pl_swapchain sw;
+    _Atomic int started;
+    _Atomic int done;
+};
+
+static void *metal_sw_swap_worker(void *arg)
+{
+    struct metal_sw_block_args *a = arg;
+    atomic_store_explicit(&a->started, 1, memory_order_release);
+    pl_swapchain_swap_buffers(a->sw);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+
+struct metal_sw_start_args {
+    pl_swapchain sw;
+    pl_gpu gpu;
+    _Atomic int started;
+    _Atomic int done;
+    _Atomic int ok;
+};
+
+static void *metal_sw_start_worker(void *arg)
+{
+    struct metal_sw_start_args *a = arg;
+    atomic_store_explicit(&a->started, 1, memory_order_release);
+    struct pl_swapchain_frame frame;
+    bool ok = pl_swapchain_start_frame(a->sw, &frame);
+    if (ok) {
+        pl_tex_clear(a->gpu, frame.fbo, (float[4]) {0.4f, 0.5f, 0.6f, 1.0f});
+        ok = pl_swapchain_submit_frame(a->sw);
+        if (ok)
+            pl_swapchain_swap_buffers(a->sw);
+    }
+    atomic_store_explicit(&a->ok, ok, memory_order_relaxed);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+
+static void metal_swapchain_lock_tests(pl_gpu gpu, pl_metal metal)
+{
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.drawableSize = CGSizeMake(32, 32);
+    pl_swapchain sw = pl_metal_create_swapchain(metal,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) layer,
+            .swapchain_depth = 2));
+    REQUIRE(sw);
+
+    // Active frame blocks resize/swap_buffers until submit.
+    struct pl_swapchain_frame frame;
+    if (pl_swapchain_start_frame(sw, &frame)) {
+        REQUIRE(frame.fbo);
+        struct metal_sw_resize_args ra = {
+            .sw = sw, .req_w = 48, .req_h = 64,
+        };
+        struct metal_sw_block_args sa = { .sw = sw };
+        pthread_t rth, sth;
+        REQUIRE(!pthread_create(&rth, NULL, metal_sw_resize_worker, &ra));
+        REQUIRE(!pthread_create(&sth, NULL, metal_sw_swap_worker, &sa));
+        // Wait for both threads to enter their blocking calls.
+        for (int i = 0; i < 1000; i++) {
+            if (atomic_load(&ra.started) && atomic_load(&sa.started))
+                break;
+            usleep(100);
+        }
+        usleep(50000);
+        REQUIRE(!atomic_load(&ra.done));
+        REQUIRE(!atomic_load(&sa.done));
+        pl_tex_clear(gpu, frame.fbo, (float[4]) {0.1f, 0.2f, 0.3f, 1.0f});
+        REQUIRE(pl_swapchain_submit_frame(sw));
+        REQUIRE(!pthread_join(rth, NULL));
+        REQUIRE(!pthread_join(sth, NULL));
+        REQUIRE(atomic_load(&ra.ok));
+        REQUIRE(atomic_load(&ra.out_w) > 0 && atomic_load(&ra.out_h) > 0);
+        REQUIRE(atomic_load(&sa.done));
+        pl_swapchain_swap_buffers(sw);
+        printf("metal: swapchain lock pair blocks resize/swap ok (%dx%d)\n",
+               atomic_load(&ra.out_w), atomic_load(&ra.out_h));
+    } else {
+        printf("metal: no drawable - skipping active-frame swapchain lock test\n");
+    }
+
+    // Cross-thread start waits for submit, then owns the lock pair.
+    if (pl_swapchain_start_frame(sw, &frame)) {
+        struct metal_sw_start_args sta = { .sw = sw, .gpu = gpu };
+        pthread_t th;
+        REQUIRE(!pthread_create(&th, NULL, metal_sw_start_worker, &sta));
+        for (int i = 0; i < 1000 && !atomic_load(&sta.started); i++)
+            usleep(100);
+        usleep(50000);
+        REQUIRE(!atomic_load(&sta.done));
+        pl_tex_clear(gpu, frame.fbo, (float[4]) {0.2f, 0.3f, 0.4f, 1.0f});
+        REQUIRE(pl_swapchain_submit_frame(sw));
+        REQUIRE(!pthread_join(th, NULL));
+        REQUIRE(atomic_load(&sta.ok));
+        pl_swapchain_swap_buffers(sw);
+        printf("metal: swapchain cross-thread start/submit/swap ok\n");
+    } else {
+        printf("metal: no drawable - skipping cross-thread swapchain test\n");
+    }
+
+    // Failed start_frame must release the lock.
+    {
+        CAMetalLayer *bad = [CAMetalLayer layer];
+        bad.drawableSize = CGSizeMake(0, 0);
+        pl_swapchain swb = pl_metal_create_swapchain(metal,
+            pl_metal_swapchain_params(
+                .layer = (__bridge void *) bad,
+                .swapchain_depth = 2));
+        REQUIRE(swb);
+        struct pl_swapchain_frame bad_frame;
+        bool started = pl_swapchain_start_frame(swb, &bad_frame);
+        if (!started) {
+            int w = 32, h = 32;
+            REQUIRE(pl_swapchain_resize(swb, &w, &h));
+        }
+        pl_swapchain_destroy(&swb);
+        printf("metal: failed-start swapchain lock release ok\n");
+    }
+
+    pl_swapchain_destroy(&sw);
+}
+
+
+struct metal_sw_wait_args {
+    pl_swapchain sw;
+    _Atomic int started;
+    _Atomic int done;
+};
+
+static void *metal_sw_wait_worker(void *arg)
+{
+    struct metal_sw_wait_args *a = arg;
+    atomic_store_explicit(&a->started, 1, memory_order_release);
+    pl_swapchain_swap_buffers(a->sw);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+
+struct metal_sw_destroy_args {
+    pl_swapchain sw;
+    _Atomic int started;
+    _Atomic int done;
+};
+
+static void *metal_sw_destroy_worker(void *arg)
+{
+    struct metal_sw_destroy_args *a = arg;
+    atomic_store_explicit(&a->started, 1, memory_order_release);
+    pl_swapchain_destroy(&a->sw);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+
+static void metal_swapchain_destroy_race_test(pl_gpu gpu, pl_metal metal)
+{
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.drawableSize = CGSizeMake(32, 32);
+    pl_swapchain sw = pl_metal_create_swapchain(metal,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) layer,
+            .swapchain_depth = 1));
+    REQUIRE(sw);
+
+    struct pl_swapchain_frame frame;
+    if (!pl_swapchain_start_frame(sw, &frame)) {
+        printf("metal: no drawable - skipping swapchain destroy race test\n");
+        pl_swapchain_destroy(&sw);
+        return;
+    }
+
+    // Block the Metal queue so presentation stays in flight.
+    id<MTLDevice> dev = (__bridge id<MTLDevice>) metal->device;
+    id<MTLSharedEvent> blocker = [dev newSharedEvent];
+    REQUIRE(blocker);
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) metal->queue;
+    id<MTLCommandBuffer> block_cb = [[queue commandBuffer] retain];
+    REQUIRE(block_cb);
+    [block_cb encodeWaitForEvent:blocker value:1];
+    [block_cb commit];
+
+    pl_tex_clear(gpu, frame.fbo, (float[4]) {0.1f, 0.2f, 0.3f, 1.0f});
+    REQUIRE(pl_swapchain_submit_frame(sw));
+
+    enum { WAITERS = 3 };
+    pthread_t wth[WAITERS];
+    struct metal_sw_wait_args wargs[WAITERS];
+    for (int i = 0; i < WAITERS; i++) {
+        wargs[i] = (struct metal_sw_wait_args) { .sw = sw };
+        REQUIRE(!pthread_create(&wth[i], NULL, metal_sw_wait_worker,
+                                &wargs[i]));
+    }
+    for (int i = 0; i < WAITERS; i++) {
+        for (int n = 0; n < 1000 && !atomic_load(&wargs[i].started); n++)
+            usleep(100);
+        REQUIRE(atomic_load(&wargs[i].started));
+    }
+    usleep(50000);
+    for (int i = 0; i < WAITERS; i++)
+        REQUIRE(!atomic_load(&wargs[i].done));
+
+    struct metal_sw_destroy_args darg = { .sw = sw };
+    pthread_t dth;
+    REQUIRE(!pthread_create(&dth, NULL, metal_sw_destroy_worker, &darg));
+    for (int n = 0; n < 1000 && !atomic_load(&darg.started); n++)
+        usleep(100);
+    REQUIRE(atomic_load(&darg.started));
+
+    // Destroy wakes waiters immediately while frame is still in flight.
+    bool waiters_done = false;
+    for (int n = 0; n < 5000 && !waiters_done; n++) {
+        waiters_done = true;
+        for (int i = 0; i < WAITERS; i++)
+            waiters_done &= atomic_load(&wargs[i].done) != 0;
+        if (!waiters_done)
+            usleep(1000);
+    }
+    REQUIRE(waiters_done);
+    usleep(20000);
+    REQUIRE(!atomic_load(&darg.done)); // still waiting for frame completion
+
+    // Release queue so destroy can finish.
+    blocker.signaledValue = 1;
+    [block_cb waitUntilCompleted];
+    REQUIRE(!pthread_join(dth, NULL));
+    REQUIRE(atomic_load(&darg.done));
+    for (int i = 0; i < WAITERS; i++)
+        REQUIRE(!pthread_join(wth[i], NULL));
+
+    [block_cb release];
+    [blocker release];
+    printf("metal: swapchain destroy/wake/waiters race ok\n");
+}
+
+struct metal_cb_frame_ctx {
+    pl_gpu gpu;
+    pl_swapchain sw;
+    _Atomic int calls;
+    _Atomic int rejected_start;
+    _Atomic int rejected_submit;
+    _Atomic int errors;
+};
+
+static void metal_cb_frame_cb(void *priv)
+{
+    struct metal_cb_frame_ctx *c = priv;
+    int idx = atomic_fetch_add_explicit(&c->calls, 1, memory_order_relaxed);
+    if (idx == 0) {
+        // Re-entrant finish must not run the next callback inline.
+        pl_gpu_finish(c->gpu);
+        if (atomic_load(&c->calls) != 1)
+            atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    }
+
+    struct pl_swapchain_frame frame;
+    if (pl_swapchain_start_frame(c->sw, &frame))
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    else
+        atomic_fetch_add_explicit(&c->rejected_start, 1, memory_order_relaxed);
+    if (pl_swapchain_submit_frame(c->sw))
+        atomic_fetch_add_explicit(&c->errors, 1, memory_order_relaxed);
+    else
+        atomic_fetch_add_explicit(&c->rejected_submit, 1, memory_order_relaxed);
+}
+
+static void metal_callback_frame_state_test(pl_gpu gpu, pl_metal metal)
+{
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.drawableSize = CGSizeMake(32, 32);
+    pl_swapchain sw = pl_metal_create_swapchain(metal,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) layer,
+            .swapchain_depth = 2));
+    REQUIRE(sw);
+
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 8, .h = 8, .format = rgba8, .host_writable = true,
+    ));
+    REQUIRE(tex);
+    uint8_t src[8 * 8 * 4] = { 0 };
+    struct metal_cb_frame_ctx c = { .gpu = gpu, .sw = sw };
+    pl_buf bufs[2];
+    for (int i = 0; i < 2; i++) {
+        bufs[i] = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src), .host_writable = true,
+        ));
+        REQUIRE(bufs[i]);
+        pl_buf_write(gpu, bufs[i], 0, src, sizeof(src));
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .buf = bufs[i],
+            .callback = metal_cb_frame_cb, .priv = &c,
+        )));
+        pl_buf_destroy(gpu, &bufs[i]);
+    }
+    pl_gpu_finish(gpu);
+    REQUIRE(atomic_load(&c.calls) == 2);
+    REQUIRE(atomic_load(&c.rejected_start) == 2);
+    REQUIRE(atomic_load(&c.rejected_submit) == 2);
+    REQUIRE(atomic_load(&c.errors) == 0);
+
+    // Callbacks did not leave a frame lock open.
+    int w = 32, h = 32;
+    REQUIRE(pl_swapchain_resize(sw, &w, &h));
+
+    // Failed start_frame callback pump leaves no frame lock.
+    CAMetalLayer *bad = [CAMetalLayer layer];
+    bad.drawableSize = CGSizeZero;
+    pl_swapchain swz = pl_metal_create_swapchain(metal,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) bad,
+            .swapchain_depth = 2));
+    REQUIRE(swz);
+    struct metal_cb_frame_ctx zc = { .gpu = gpu, .sw = swz };
+    struct pl_gpu_metal *gp = PL_PRIV(gpu);
+    mtl_gpu_lock(gp);
+    mtl_callback_add_ready(gpu, metal_cb_frame_cb, &zc);
+    mtl_gpu_unlock(gp);
+    struct pl_swapchain_frame bad_frame;
+    REQUIRE(!pl_swapchain_start_frame(swz, &bad_frame));
+    REQUIRE(atomic_load(&zc.calls) == 1);
+    REQUIRE(atomic_load(&zc.rejected_start) == 1);
+    REQUIRE(atomic_load(&zc.rejected_submit) == 1);
+    REQUIRE(atomic_load(&zc.errors) == 0);
+    w = 32;
+    h = 32;
+    REQUIRE(pl_swapchain_resize(swz, &w, &h));
+
+    pl_swapchain_destroy(&swz);
+    pl_swapchain_destroy(&sw);
+    pl_tex_destroy(gpu, &tex);
+    printf("metal: callback swapchain frame rejection/state ok\n");
+}
+
+struct metal_frame_cb_count {
+    _Atomic int calls;
+};
+
+static void metal_frame_cb_increment(void *priv)
+{
+    struct metal_frame_cb_count *c = priv;
+    atomic_fetch_add_explicit(&c->calls, 1, memory_order_relaxed);
+}
+
+static void metal_active_frame_destroy_test(pl_log log)
+{
+    pl_metal m = pl_metal_create(log, NULL);
+    if (!m) {
+        printf("metal: no Metal device for active-frame destroy test\n");
+        return;
+    }
+    pl_gpu gpu = m->gpu;
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.drawableSize = CGSizeMake(32, 32);
+    pl_swapchain sw = pl_metal_create_swapchain(m,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) layer,
+            .swapchain_depth = 2));
+    REQUIRE(sw);
+
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 8, .h = 8, .format = rgba8, .host_writable = true,
+    ));
+    REQUIRE(tex);
+    uint8_t src[8 * 8 * 4] = { 0 };
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(src), .host_writable = true,
+    ));
+    REQUIRE(buf);
+    pl_buf_write(gpu, buf, 0, src, sizeof(src));
+    struct metal_frame_cb_count cb = { 0 };
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex, .buf = buf,
+        .callback = metal_frame_cb_increment, .priv = &cb,
+    )));
+    pl_buf_destroy(gpu, &buf);
+
+    struct pl_swapchain_frame frame;
+    bool started = pl_swapchain_start_frame(sw, &frame);
+    if (started) {
+        // Active frame rejects GPU destruction despite pending callbacks.
+        pl_metal_destroy(&m);
+        REQUIRE(m != NULL);
+        REQUIRE(pl_metal_get(gpu) == m);
+        REQUIRE(!pl_gpu_destroy(gpu));
+        REQUIRE(m && m->gpu == gpu);
+        REQUIRE(pl_metal_get(gpu) == m);
+
+        pl_tex_clear(gpu, frame.fbo, (float[4]) {0.2f, 0.3f, 0.4f, 1.0f});
+        REQUIRE(pl_swapchain_submit_frame(sw));
+        pl_swapchain_swap_buffers(sw);
+    }
+    pl_gpu_finish(gpu);
+    REQUIRE(atomic_load(&cb.calls) == 1);
+    pl_swapchain_destroy(&sw);
+    pl_tex_destroy(gpu, &tex);
+
+    // Swapchain destroy handles an active frame.
+    {
+        CAMetalLayer *l2 = [CAMetalLayer layer];
+        l2.drawableSize = CGSizeMake(16, 16);
+        pl_swapchain sw2 = pl_metal_create_swapchain(m,
+            pl_metal_swapchain_params(
+                .layer = (__bridge void *) l2,
+                .swapchain_depth = 2));
+        REQUIRE(sw2);
+        struct pl_swapchain_frame f2;
+        if (pl_swapchain_start_frame(sw2, &f2))
+            REQUIRE(f2.fbo);
+        pl_swapchain_destroy(&sw2);
+    }
+    pl_metal_destroy(&m);
+    REQUIRE(m == NULL);
+    printf("metal: active-frame destroy rejection ok\n");
+}
+
+
+@interface MetalBlockingLayer : CAMetalLayer
+@end
+
+static _Atomic int metal_block_layer_entered;
+static _Atomic int metal_block_layer_release;
+static _Atomic int metal_block_layer_reenter_destroy;
+static _Atomic int metal_block_layer_reenter_rejected;
+static _Atomic int metal_block_layer_reenter_done;
+static pl_metal metal_block_layer_metal;
+
+@implementation MetalBlockingLayer
+- (void)setDevice:(id<MTLDevice>)device
+{
+    atomic_store_explicit(&metal_block_layer_entered, 1, memory_order_release);
+    if (atomic_exchange_explicit(&metal_block_layer_reenter_destroy, 0,
+                                 memory_order_acq_rel))
+    {
+        pl_metal mcopy = metal_block_layer_metal;
+        pl_metal_destroy(&mcopy);
+        if (mcopy == metal_block_layer_metal)
+            atomic_store_explicit(&metal_block_layer_reenter_rejected, 1,
+                                  memory_order_release);
+        atomic_store_explicit(&metal_block_layer_reenter_done, 1,
+                              memory_order_release);
+    }
+    while (!atomic_load_explicit(&metal_block_layer_release,
+                                 memory_order_acquire))
+    {
+        usleep(1000);
+    }
+    [super setDevice:device];
+}
+@end
+
+struct metal_frame_hold_args {
+    pl_swapchain sw;
+    pl_gpu gpu;
+    _Atomic int started; // 1 = started, -1 = failed to start
+    _Atomic int release;
+    _Atomic int submitted;
+};
+
+static void *metal_frame_hold_worker(void *arg)
+{
+    struct metal_frame_hold_args *a = arg;
+    struct pl_swapchain_frame frame;
+    if (!pl_swapchain_start_frame(a->sw, &frame)) {
+        atomic_store_explicit(&a->started, -1, memory_order_release);
+        return NULL;
+    }
+    atomic_store_explicit(&a->started, 1, memory_order_release);
+    while (!atomic_load_explicit(&a->release, memory_order_acquire))
+        usleep(100);
+    pl_tex_clear(a->gpu, frame.fbo, (float[4]) {0.1f, 0.5f, 0.9f, 1.0f});
+    bool ok = pl_swapchain_submit_frame(a->sw);
+    if (ok)
+        pl_swapchain_swap_buffers(a->sw);
+    atomic_store_explicit(&a->submitted, ok ? 1 : 0, memory_order_release);
+    return NULL;
+}
+
+static void metal_cross_thread_frame_destroy_test(pl_log log)
+{
+    pl_metal m = pl_metal_create(log, NULL);
+    if (!m) {
+        printf("metal: no Metal device for cross-thread frame test\n");
+        return;
+    }
+    pl_gpu gpu = m->gpu;
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.drawableSize = CGSizeMake(32, 32);
+    pl_swapchain sw = pl_metal_create_swapchain(m,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) layer,
+            .swapchain_depth = 2));
+    REQUIRE(sw);
+
+    struct metal_frame_hold_args args = { .sw = sw, .gpu = gpu };
+    pthread_t th;
+    REQUIRE(!pthread_create(&th, NULL, metal_frame_hold_worker, &args));
+    for (int i = 0; i < 5000 && !atomic_load(&args.started); i++)
+        usleep(100);
+    REQUIRE(atomic_load(&args.started) != 0);
+    if (atomic_load(&args.started) < 0) {
+        REQUIRE(!pthread_join(th, NULL));
+        printf("metal: no drawable - skipping cross-thread frame test\n");
+        pl_swapchain_destroy(&sw);
+        pl_metal_destroy(&m);
+        return;
+    }
+
+    // Active frame on another thread rejects destruction; objects stay valid.
+    pl_metal mc = m;
+    pl_metal_destroy(&mc);
+    REQUIRE(mc == m);
+    REQUIRE(pl_metal_get(gpu) == m);
+    REQUIRE(!pl_gpu_destroy(gpu));
+    REQUIRE(pl_metal_get(gpu) == m);
+
+    atomic_store_explicit(&args.release, 1, memory_order_release);
+    REQUIRE(!pthread_join(th, NULL));
+    REQUIRE(atomic_load(&args.submitted) == 1);
+
+    // After submit, destruction succeeds.
+    pl_swapchain_destroy(&sw);
+    pl_metal_destroy(&m);
+    REQUIRE(m == NULL);
+    printf("metal: cross-thread active-frame destroy rejection ok\n");
+}
+
+struct metal_sw_create_args {
+    pl_metal metal;
+    void *layer;
+    _Atomic int started;
+    _Atomic int done;
+    _Atomic int ok;
+    pl_swapchain sw;
+};
+
+static void *metal_sw_create_worker(void *arg)
+{
+    struct metal_sw_create_args *a = arg;
+    atomic_store_explicit(&a->started, 1, memory_order_release);
+    a->sw = pl_metal_create_swapchain(a->metal,
+        pl_metal_swapchain_params(
+            .layer = a->layer,
+            .swapchain_depth = 2));
+    atomic_store_explicit(&a->ok, a->sw != NULL, memory_order_relaxed);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+
+struct metal_destroy_call_args {
+    pl_metal metal;
+    _Atomic int started;
+    _Atomic int done;
+    _Atomic int destroyed;
+};
+
+static void *metal_destroy_call_worker(void *arg)
+{
+    struct metal_destroy_call_args *a = arg;
+    atomic_store_explicit(&a->started, 1, memory_order_release);
+    pl_metal_destroy(&a->metal);
+    atomic_store_explicit(&a->destroyed, a->metal == NULL, memory_order_relaxed);
+    atomic_store_explicit(&a->done, 1, memory_order_release);
+    return NULL;
+}
+
+static void metal_creation_destroy_wait_test(pl_log log)
+{
+    pl_metal m = pl_metal_create(log, NULL);
+    if (!m) {
+        printf("metal: no Metal device for creation/destroy wait test\n");
+        return;
+    }
+    pl_gpu gpu = m->gpu;
+
+    // Hold a frame so destruction rejects after the creator finishes.
+    CAMetalLayer *hold_layer = [CAMetalLayer layer];
+    hold_layer.drawableSize = CGSizeMake(16, 16);
+    pl_swapchain sw_hold = pl_metal_create_swapchain(m,
+        pl_metal_swapchain_params(
+            .layer = (__bridge void *) hold_layer,
+            .swapchain_depth = 2));
+    REQUIRE(sw_hold);
+    struct pl_swapchain_frame hold_frame;
+    bool holding = pl_swapchain_start_frame(sw_hold, &hold_frame);
+    if (!holding) {
+        printf("metal: no drawable - skipping creation/destroy wait test\n");
+        pl_swapchain_destroy(&sw_hold);
+        pl_metal_destroy(&m);
+        return;
+    }
+
+    // Block create_swapchain; destroy must wait for the creation ref.
+    atomic_store(&metal_block_layer_entered, 0);
+    atomic_store(&metal_block_layer_release, 0);
+    atomic_store(&metal_block_layer_reenter_destroy, 0);
+    MetalBlockingLayer *block_layer = [MetalBlockingLayer layer];
+    block_layer.drawableSize = CGSizeMake(16, 16);
+    struct metal_sw_create_args ca = {
+        .metal = m, .layer = (__bridge void *) block_layer,
+    };
+    pthread_t create_th;
+    REQUIRE(!pthread_create(&create_th, NULL, metal_sw_create_worker, &ca));
+    for (int i = 0; i < 5000 && !atomic_load(&metal_block_layer_entered); i++)
+        usleep(100);
+    REQUIRE(atomic_load(&metal_block_layer_entered));
+
+    struct metal_destroy_call_args da = { .metal = m };
+    pthread_t destroy_th;
+    REQUIRE(!pthread_create(&destroy_th, NULL, metal_destroy_call_worker,
+                            &da));
+    for (int i = 0; i < 5000 && !atomic_load(&da.started); i++)
+        usleep(100);
+    REQUIRE(atomic_load(&da.started));
+    usleep(50000);
+    REQUIRE(!atomic_load(&da.done)); // waiting for active creator
+
+    atomic_store(&metal_block_layer_release, 1);
+    REQUIRE(!pthread_join(create_th, NULL));
+    REQUIRE(atomic_load(&ca.ok));
+    REQUIRE(ca.sw != NULL);
+
+    // Destroy wakes after creation, then rejects for the active frame.
+    REQUIRE(!pthread_join(destroy_th, NULL));
+    REQUIRE(atomic_load(&da.done));
+    REQUIRE(!atomic_load(&da.destroyed));
+    REQUIRE(da.metal == m);
+    REQUIRE(pl_metal_get(gpu) == m);
+    pl_swapchain_destroy(&ca.sw);
+
+    // Clean up held frame, then destroy.
+    REQUIRE(pl_swapchain_submit_frame(sw_hold));
+    pl_swapchain_swap_buffers(sw_hold);
+    pl_swapchain_destroy(&sw_hold);
+    pl_metal_destroy(&m);
+    REQUIRE(m == NULL);
+    printf("metal: destroy waits for swapchain creation operation ok\n");
+
+    // FX creation during a waiting destroy keeps the GPU alive.
+    pl_metal m2 = pl_metal_create(log, NULL);
+    if (!m2) {
+        printf("metal: no Metal device for FX create/destroy test\n");
+        return;
+    }
+    pl_gpu gpu2 = m2->gpu;
+    pl_fmt fx_fmt = pl_find_named_fmt(gpu2, "rgba16hf");
+    REQUIRE(fx_fmt);
+
+    REQUIRE(mtl_gpu_op_begin(gpu2)); // simulate in-flight creator/operation
+    struct metal_destroy_call_args da2 = { .metal = m2 };
+    pthread_t destroy_th2;
+    REQUIRE(!pthread_create(&destroy_th2, NULL, metal_destroy_call_worker,
+                            &da2));
+    for (int i = 0; i < 5000 && !atomic_load(&da2.started); i++)
+        usleep(100);
+    REQUIRE(atomic_load(&da2.started));
+    usleep(30000);
+    REQUIRE(!atomic_load(&da2.done));
+
+    pl_metal_fx fx = pl_metal_fx_create(m2,
+        pl_metal_fx_params(
+            .input_w = 16, .input_h = 16,
+            .output_w = 16, .output_h = 16,
+            .input_format = fx_fmt, .output_format = fx_fmt,
+            .color = { .transfer = PL_COLOR_TRC_SRGB },
+        ));
+    mtl_gpu_op_end(gpu2);
+    REQUIRE(!pthread_join(destroy_th2, NULL));
+    if (!fx) {
+        printf("metal: MetalFX unavailable - FX create/destroy skip\n");
+        REQUIRE(atomic_load(&da2.done));
+        REQUIRE(atomic_load(&da2.destroyed));
+        REQUIRE(da2.metal == NULL);
+        return;
+    }
+    REQUIRE(atomic_load(&da2.done));
+    REQUIRE(!atomic_load(&da2.destroyed));
+    REQUIRE(da2.metal == m2);
+    REQUIRE(pl_metal_get(gpu2) == m2);
+
+    pl_metal_fx_destroy(&fx);
+    pl_metal_destroy(&m2);
+    REQUIRE(m2 == NULL);
+    printf("metal: destroy waits for FX creation operation ok\n");
+}
+
+
+static void metal_live_swapchain_destroy_test(pl_log log)
+{
+    // Concurrent swapchain creation and destroy (no active frame): destroy
+    // waits for creation, then rejects because a live swapchain exists.
+    pl_metal m = pl_metal_create(log, NULL);
+    if (!m) {
+        printf("metal: no Metal device for live-swapchain destroy test\n");
+        return;
+    }
+    pl_gpu gpu = m->gpu;
+    atomic_store(&metal_block_layer_entered, 0);
+    atomic_store(&metal_block_layer_release, 0);
+    atomic_store(&metal_block_layer_reenter_destroy, 0);
+    MetalBlockingLayer *layer = [MetalBlockingLayer layer];
+    layer.drawableSize = CGSizeMake(16, 16);
+    struct metal_sw_create_args ca = {
+        .metal = m, .layer = (__bridge void *) layer,
+    };
+    pthread_t create_th;
+    REQUIRE(!pthread_create(&create_th, NULL, metal_sw_create_worker, &ca));
+    for (int i = 0; i < 5000 && !atomic_load(&metal_block_layer_entered); i++)
+        usleep(100);
+    REQUIRE(atomic_load(&metal_block_layer_entered));
+
+    struct metal_destroy_call_args da = { .metal = m };
+    pthread_t destroy_th;
+    REQUIRE(!pthread_create(&destroy_th, NULL, metal_destroy_call_worker,
+                            &da));
+    for (int i = 0; i < 5000 && !atomic_load(&da.started); i++)
+        usleep(100);
+    REQUIRE(atomic_load(&da.started));
+    usleep(50000);
+    REQUIRE(!atomic_load(&da.done));
+
+    atomic_store(&metal_block_layer_release, 1);
+    REQUIRE(!pthread_join(create_th, NULL));
+    REQUIRE(atomic_load(&ca.ok));
+    REQUIRE(ca.sw != NULL);
+    REQUIRE(!pthread_join(destroy_th, NULL));
+    REQUIRE(atomic_load(&da.done));
+    REQUIRE(!atomic_load(&da.destroyed));
+    REQUIRE(da.metal == m);
+    REQUIRE(pl_metal_get(gpu) == m);
+
+    pl_swapchain_destroy(&ca.sw);
+    pl_metal_destroy(&m);
+    REQUIRE(m == NULL);
+    printf("metal: live swapchain rejects concurrent GPU destroy ok\n");
+
+    // Reentrant destroy from inside an active operation must reject, not wait
+    // on its own active_ops reference.
+    pl_metal m2 = pl_metal_create(log, NULL);
+    if (!m2) {
+        printf("metal: no Metal device for reentrant destroy test\n");
+        return;
+    }
+    gpu = m2->gpu;
+    atomic_store(&metal_block_layer_entered, 0);
+    atomic_store(&metal_block_layer_release, 0);
+    atomic_store(&metal_block_layer_reenter_destroy, 1);
+    atomic_store(&metal_block_layer_reenter_rejected, 0);
+    atomic_store(&metal_block_layer_reenter_done, 0);
+    metal_block_layer_metal = m2;
+    MetalBlockingLayer *layer2 = [MetalBlockingLayer layer];
+    layer2.drawableSize = CGSizeMake(16, 16);
+    struct metal_sw_create_args ca2 = {
+        .metal = m2, .layer = (__bridge void *) layer2,
+    };
+    pthread_t create_th2;
+    REQUIRE(!pthread_create(&create_th2, NULL, metal_sw_create_worker, &ca2));
+    for (int i = 0; i < 5000 && !atomic_load(&metal_block_layer_reenter_done); i++)
+        usleep(100);
+    REQUIRE(atomic_load(&metal_block_layer_reenter_done));
+    REQUIRE(atomic_load(&metal_block_layer_reenter_rejected));
+    REQUIRE(pl_metal_get(gpu) == m2);
+    atomic_store(&metal_block_layer_release, 1);
+    REQUIRE(!pthread_join(create_th2, NULL));
+    REQUIRE(atomic_load(&ca2.ok));
+    REQUIRE(ca2.sw != NULL);
+    pl_swapchain_destroy(&ca2.sw);
+    pl_metal_destroy(&m2);
+    REQUIRE(m2 == NULL);
+    metal_block_layer_metal = NULL;
+    printf("metal: reentrant GPU destroy during active op rejected ok\n");
+}
+
 int main()
 {
     pl_log log = pl_test_logger();
@@ -7054,6 +8538,21 @@ int main()
     metal_cmd_buffer_fail_test(log);
     metal_callback_destroy_test(log);
 
+    // ---- multithreaded/teardown regression tests ----
+    metal_thread_safety_tests(gpu, metal);
+    metal_callback_blocking_test(gpu);
+    metal_callback_reentry_test(gpu, metal);
+    metal_partial_init_destroy_test();
+    metal_teardown_reentry_test(log);
+    metal_swapchain_lock_tests(gpu, metal);
+    metal_swapchain_destroy_race_test(gpu, metal);
+    metal_callback_frame_state_test(gpu, metal);
+    metal_active_frame_destroy_test(log);
+    metal_cross_thread_frame_destroy_test(log);
+    metal_creation_destroy_wait_test(log);
+    metal_live_swapchain_destroy_test(log);
+
+    // ---- recoverable command-buffer errors and fatal failures ----
     metal_error_recovery_tests(log);
 
     metal_shader_cache_tests(log);

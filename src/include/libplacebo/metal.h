@@ -26,6 +26,11 @@ PL_API_BEGIN
 // Native Metal backend (macOS 14+, Apple7+ GPUs).
 // Objective-C objects are passed as opaque `void *` (bridged `id<MTL...>` /
 // `CAMetalLayer *`) and retained by the backend.
+//
+// Thread-safety: concurrent-safe with reentrant callbacks. Destruction must
+// not race with use; GPU destruction is rejected while callbacks, active
+// frames, live swapchains, live MetalFX scalers, teardown, or a reentrant
+// active operation are present, and waits for in-flight creation.
 
 typedef const struct pl_metal_t {
     pl_gpu gpu;
@@ -46,6 +51,8 @@ struct pl_metal_params {
 // absolute, user-owned cache directory before creating the GPU. Otherwise
 // compiled objects are cached in memory only.
 PL_API pl_metal pl_metal_create(pl_log log, const struct pl_metal_params *params);
+// Destroys the Metal GPU and all associated resources. Must not be called from
+// a libplacebo callback or concurrently with other callers using this GPU.
 PL_API void pl_metal_destroy(pl_metal *metal);
 PL_API pl_metal pl_metal_get(pl_gpu gpu);
 
@@ -210,7 +217,10 @@ struct pl_metal_fx_params {
 };
 #define pl_metal_fx_params(...) (&(struct pl_metal_fx_params) { __VA_ARGS__ })
 
+// The scaler requires its parent `pl_metal` to outlive it; parent destruction
+// is rejected while any scaler is alive.
 PL_API pl_metal_fx pl_metal_fx_create(pl_metal metal, const struct pl_metal_fx_params *params);
+// Must not race with pl_metal_fx_upscale() on the same scaler.
 PL_API void pl_metal_fx_destroy(pl_metal_fx *fx);
 
 // Encode a MetalFX spatial upscale from `src` into `dst` in the Metal gpu's

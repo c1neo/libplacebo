@@ -25,6 +25,7 @@
 #include "../common.h"
 #include "../gpu.h"
 #include "../glsl/spirv.h"
+#include "../pl_thread.h"
 #include <libplacebo/swapchain.h>
 
 struct mtl_failed_flag {
@@ -187,10 +188,12 @@ struct pl_gpu_metal {
     size_t num_timer_segments;
     size_t cap_timer_segments;
 
-    // Deferred async callbacks; only the render thread mutates the list, while
-    // completion handlers mark tasks ready.
+    // Deferred callbacks (p->lock); handlers only mark tasks ready.
     struct mtl_callback_task *callbacks_head;
     struct mtl_callback_task *callbacks_tail;
+    // Ready tasks detached for delivery outside p->lock.
+    struct mtl_callback_task *deliver_head;
+    struct mtl_callback_task *deliver_tail;
     struct mtl_callback_task **cb_callbacks;
     size_t num_cb_callbacks;
     size_t cap_cb_callbacks;
@@ -215,6 +218,24 @@ struct pl_gpu_metal {
     bool is_failed;         // alias kept for source compatibility
 
     struct mtl_shader_cache *shader_cache; // compiled objects (gpu_pass.m)
+
+    // Recursive GPU lock; lock_depth counts owner recursion for wait release.
+    // Never held across user callbacks.
+    pl_mutex lock;
+    int lock_depth;
+
+    // Serializes callback delivery; never held with p->lock.
+    pl_mutex callback_lock;
+    bool callback_running; // protected by p->lock
+    bool destroying;       // teardown started; new GPU work is rejected
+    int active_frames;     // started swapchain frames (protected by p->lock)
+    int live_swapchains;   // live swapchains (protected by p->lock)
+    int num_fx;            // live MetalFX scalers (protected by p->lock)
+
+    // In-flight creators/operations; destruction waits for zero.
+    pl_mutex ops_lock;
+    pl_cond ops_cond;
+    int active_ops;        // protected by ops_lock
 
     struct pl_metal_t *metal; // owning public wrapper, for pl_metal_get()
 };
@@ -475,10 +496,27 @@ void mtl_timer_op_sample_blit(const struct mtl_timer_op *op,
 bool mtl_timer_per_pass_supported(pl_gpu gpu);
 void mtl_timer_force_fallback(pl_gpu gpu, bool force);
 
-// Queue an asynchronous operation callback to fire after the current pending
-// command buffer completes. Must be drained on the render thread (gpu.m).
+// Recursive GPU lock helpers (gpu.m); pair on the same thread.
+void    mtl_gpu_lock(struct pl_gpu_metal *p);
+void    mtl_gpu_unlock(struct pl_gpu_metal *p);
+
+// Active-operation refs for construction/publication; destroy waits for zero.
+bool    mtl_gpu_op_begin(pl_gpu gpu);
+void    mtl_gpu_op_end(pl_gpu gpu);
+// True while executing a user callback on the current thread.
+bool    mtl_gpu_in_callback(void);
+
+// Queue callback after pending command buffer completion (p->lock held).
 void    mtl_callback_add(pl_gpu gpu, void (*callback)(void *), void *priv);
+// Queue an already-ready callback through the same serialized path.
+void    mtl_callback_add_ready(pl_gpu gpu, void (*callback)(void *), void *priv);
+// Move ready callbacks to the delivery queue (p->lock held).
 void    mtl_drain_callbacks(pl_gpu gpu);
+// Deliver detached callbacks outside p->lock without blocking on another
+// runner; skipped if the current thread holds a swapchain lock.
+void    mtl_callbacks_pump(pl_gpu gpu);
+// True if the current thread holds any swapchain lock.
+bool    mtl_any_swapchain_locked(void);
 
 // Release all pooled upload staging buffers (gpu_tex.m).
 void    mtl_stage_pool_destroy(struct pl_gpu_metal *p);

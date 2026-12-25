@@ -1195,9 +1195,8 @@ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
                 // callback frees it; defer until GPU completion.
                 mtl_callback_add(gpu, params->callback, params->priv);
             } else {
-                // Host-pointer uploads are copied into staging synchronously,
-                // so the source memory is free now.
-                params->callback(params->priv);
+                // Copied synchronously; deliver outside the GPU lock.
+                mtl_callback_add_ready(gpu, params->callback, params->priv);
             }
         }
     }

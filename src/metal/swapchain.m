@@ -19,6 +19,9 @@
  *
  * Wraps drawables as renderable pl_tex and presents them via the libplacebo
  * queue. Layer config changes are deferred until before the next drawable.
+ *
+ * start_frame/submit_frame hold a recursive lock across the frame pair;
+ * callbacks run unlocked and pending textures are destroyed under the GPU lock.
  */
 
 #import <Foundation/Foundation.h>
@@ -298,6 +301,13 @@ struct pl_sw_metal {
     pl_tex fbo;             // wrapped texture of current frame, or NULL
     void *cond;             // NSCondition *            (+1 retained)
 
+    // Recursive swapchain lock; lock_depth tracks owner recursion for waits.
+    pl_mutex lock;
+    int lock_depth;
+    bool frame_locked;      // lock held from start_frame through submit_frame
+    bool destroying;
+    _Atomic int active;     // active callers/waiters; destroy waits for zero
+
     // Presentation / backpressure state
     int swapchain_depth;    // requested frames in flight, clamped [1, 3]
     int frames_in_flight;   // presented but incomplete; guarded by cond
@@ -342,6 +352,71 @@ static inline CAMetalLayer *sw_layer(struct pl_sw_metal *p)
 static inline NSCondition *sw_cond(struct pl_sw_metal *p)
 {
     return (__bridge NSCondition *) p->cond;
+}
+
+static _Thread_local int mtl_tls_swap_locks;
+
+bool mtl_any_swapchain_locked(void)
+{
+    return mtl_tls_swap_locks > 0;
+}
+
+static void mtl_sw_lock(struct pl_sw_metal *p)
+{
+    pl_mutex_lock(&p->lock);
+    p->lock_depth++;
+    mtl_tls_swap_locks++;
+}
+
+static void mtl_sw_unlock(struct pl_sw_metal *p)
+{
+    pl_assert(p->lock_depth > 0);
+    p->lock_depth--;
+    mtl_tls_swap_locks--;
+    pl_mutex_unlock(&p->lock);
+}
+
+static int mtl_sw_suspend(struct pl_sw_metal *p)
+{
+    int depth = p->lock_depth;
+    pl_assert(depth > 0);
+    p->lock_depth = 0;
+    mtl_tls_swap_locks -= depth;
+    for (int i = 0; i < depth; i++)
+        pl_mutex_unlock(&p->lock);
+    return depth;
+}
+
+static void mtl_sw_resume(struct pl_sw_metal *p, int depth)
+{
+    for (int i = 0; i < depth; i++)
+        pl_mutex_lock(&p->lock);
+    p->lock_depth = depth;
+    mtl_tls_swap_locks += depth;
+}
+
+static void mtl_sw_exit(struct pl_sw_metal *p)
+{
+    NSCondition *cond = sw_cond(p);
+    [cond lock];
+    int prev = atomic_fetch_sub_explicit(&p->active, 1, memory_order_acq_rel);
+    if (prev <= 2)
+        [cond broadcast];
+    [cond unlock];
+}
+
+static bool mtl_sw_enter(pl_swapchain sw, struct pl_sw_metal **out)
+{
+    struct pl_sw_metal *p = PL_PRIV(sw);
+    atomic_fetch_add_explicit(&p->active, 1, memory_order_acq_rel);
+    mtl_sw_lock(p);
+    *out = p;
+    if (p->destroying) {
+        mtl_sw_unlock(p);
+        mtl_sw_exit(p);
+        return false;
+    }
+    return true;
 }
 
 // Find a renderable/blit-capable pl_fmt matching a MTLPixelFormat.
@@ -813,10 +888,11 @@ static void apply_layer_config(pl_swapchain sw)
     layer.wantsExtendedDynamicRangeContent = edr ? YES : NO;
 }
 
-// Destroy wrapped textures of completed pending frames on the render thread.
+// Destroy wrapped textures of completed pending frames; swapchain lock held.
 static void reap_pending_frames(pl_swapchain sw)
 {
     struct pl_sw_metal *p = PL_PRIV(sw);
+    struct pl_gpu_metal *gp = PL_PRIV(sw->gpu);
     NSCondition *cond = sw_cond(p);
 
     for (int i = 0; i < MTL_MAX_PENDING_FRAMES; i++) {
@@ -829,8 +905,11 @@ static void reap_pending_frames(pl_swapchain sw)
             p->pending[i].completed = false;
         }
         [cond unlock];
-        if (fbo)
+        if (fbo) {
+            mtl_gpu_lock(gp);
             pl_tex_destroy(sw->gpu, &fbo);
+            mtl_gpu_unlock(gp);
+        }
     }
 }
 
@@ -839,38 +918,82 @@ static void reap_pending_frames(pl_swapchain sw)
 static void mtl_sw_destroy(pl_swapchain sw)
 {
     struct pl_sw_metal *p = PL_PRIV(sw);
+    struct pl_gpu_metal *gp = PL_PRIV(sw->gpu);
 
-    // Discard any frame in progress (start_frame/submit_frame without swap).
+    atomic_fetch_add_explicit(&p->active, 1, memory_order_acq_rel);
+    mtl_sw_lock(p);
+    if (p->destroying) {
+        // Another destroyer owns teardown; wait for our active ref to drop.
+        mtl_sw_unlock(p);
+        mtl_sw_exit(p);
+        return;
+    }
+    p->destroying = true;
+    bool had_frame = p->frame_locked;
+    p->frame_locked = false;
+
+    // Discard any active frame.
+    mtl_gpu_lock(gp);
+    if (had_frame) {
+        pl_assert(gp->active_frames > 0);
+        gp->active_frames--;
+    }
     if (p->fbo)
         pl_tex_destroy(sw->gpu, &p->fbo);
+    mtl_gpu_unlock(gp);
     if (p->drawable) {
         [(__bridge id<CAMetalDrawable>) p->drawable release];
         p->drawable = NULL;
     }
 
-    // Wait for all presented frames to complete before freeing the swapchain;
-    // completion handlers access `p` under `cond`.
+    // Wake waiters, then wait for frames and callers to drain.
     NSCondition *cond = sw_cond(p);
     [cond lock];
-    while (p->frames_in_flight > 0)
-        [cond wait];
+    [cond broadcast];
     [cond unlock];
 
-    // All frames are complete; their wrapped textures can now be destroyed.
+    // Release all held swapchain lock depths so waiters can resume and exit.
+    mtl_sw_suspend(p);
+
+    // Wait for frames and other active callers/waiters to drain.
+    for (;;) {
+        [cond lock];
+        bool frames_done = p->frames_in_flight == 0;
+        bool callers_done =
+            atomic_load_explicit(&p->active, memory_order_acquire) <= 1;
+        if (frames_done && callers_done) {
+            [cond unlock];
+            break;
+        }
+        [cond wait];
+        [cond unlock];
+    }
+
+    // Destroy pending textures without the swapchain lock.
+    mtl_gpu_lock(gp);
     for (int i = 0; i < MTL_MAX_PENDING_FRAMES; i++) {
         if (p->pending[i].in_use && p->pending[i].fbo)
             pl_tex_destroy(sw->gpu, &p->pending[i].fbo);
+        p->pending[i].fbo = NULL;
         p->pending[i].in_use = false;
         p->pending[i].completed = false;
     }
+    mtl_gpu_unlock(gp);
 
     // Drop our feedback reference; pending handlers hold their own.
     mtl_present_feedback_release(p->feedback);
     p->feedback = NULL;
 
+    // No callers remain; the swapchain mutex is unlocked.
+    pl_mutex_destroy(&p->lock);
     [cond release];
     if (p->layer)
         [(__bridge CAMetalLayer *) p->layer release];
+
+    mtl_gpu_lock(gp);
+    pl_assert(gp->live_swapchains > 0);
+    gp->live_swapchains--;
+    mtl_gpu_unlock(gp);
     pl_free((void *) sw);
 }
 
@@ -884,32 +1007,57 @@ struct mtl_present_feedback *pl_metal_swapchain_test_feedback(pl_swapchain sw)
 
 static int mtl_sw_latency(pl_swapchain sw)
 {
-    struct pl_sw_metal *p = PL_PRIV(sw);
-    return p->swapchain_depth;
+    pl_gpu gpu = sw->gpu;
+    struct pl_sw_metal *p;
+    if (!mtl_sw_enter(sw, &p))
+        return 0;
+    bool outer = p->lock_depth == 1;
+    int ret = p->swapchain_depth;
+    mtl_sw_unlock(p);
+    mtl_sw_exit(p);
+    if (outer)
+        mtl_callbacks_pump(gpu);
+    return ret;
 }
 
 static bool mtl_sw_get_present_info(pl_swapchain sw,
                                     struct pl_swapchain_present_info *out)
 {
-    struct pl_sw_metal *p = PL_PRIV(sw);
-    if (!p->feedback)
+    pl_gpu gpu = sw->gpu;
+    struct pl_sw_metal *p;
+    if (!mtl_sw_enter(sw, &p))
         return false;
-
-    // MTLDrawable.presentedTime uses the CACurrentMediaTime() clock.
-    return mtl_present_feedback_query_at(p->feedback, out,
-                                         CACurrentMediaTime());
+    bool outer = p->lock_depth == 1;
+    bool ret = false;
+    if (p->feedback) {
+        // presentedTime uses the CACurrentMediaTime() clock.
+        ret = mtl_present_feedback_query_at(p->feedback, out,
+                                            CACurrentMediaTime());
+    }
+    mtl_sw_unlock(p);
+    mtl_sw_exit(p);
+    if (outer)
+        mtl_callbacks_pump(gpu);
+    return ret;
 }
 
 static bool mtl_sw_resize(pl_swapchain sw, int *width, int *height)
 {
-    struct pl_sw_metal *p = PL_PRIV(sw);
-    CAMetalLayer *layer = sw_layer(p);
+    pl_gpu gpu = sw->gpu;
+    struct pl_sw_metal *p;
+    if (!mtl_sw_enter(sw, &p))
+        return false;
+    bool outer = p->lock_depth == 1;
 
+    // Same-thread recursive resize while a frame is active.
     if (p->drawable || p->fbo) {
         PL_ERR(sw, "Cannot resize Metal swapchain while a frame is in progress");
+        mtl_sw_unlock(p);
+        mtl_sw_exit(p);
         return false;
     }
 
+    CAMetalLayer *layer = sw_layer(p);
     CGSize cur = layer.drawableSize;
     const int req_w = *width > 0 ? *width : 0;
     const int req_h = *height > 0 ? *height : 0;
@@ -929,70 +1077,115 @@ static bool mtl_sw_resize(pl_swapchain sw, int *width, int *height)
 
     *width = cur.width > 0 ? (int) cur.width : 0;
     *height = cur.height > 0 ? (int) cur.height : 0;
+    mtl_sw_unlock(p);
+    mtl_sw_exit(p);
+    if (outer)
+        mtl_callbacks_pump(gpu);
     return true;
 }
 
-static void mtl_sw_colorspace_hint(pl_swapchain sw, const struct pl_color_space *csp)
+static void mtl_sw_colorspace_hint(pl_swapchain sw,
+                                   const struct pl_color_space *csp)
 {
-    struct pl_sw_metal *p = PL_PRIV(sw);
+    pl_gpu gpu = sw->gpu;
+    struct pl_sw_metal *p;
+    if (!mtl_sw_enter(sw, &p))
+        return;
+    bool outer = p->lock_depth == 1;
 
     const bool explicit_hint = !mtl_sw_hint_is_reset(csp);
     struct pl_color_space hint = normalize_hint(csp);
-    if (p->have_last_hint && p->last_hint_explicit == explicit_hint &&
-        pl_color_space_equal(&p->last_hint, &hint))
-        return;
-    p->last_hint = hint;
-    p->last_hint_explicit = explicit_hint;
-    p->have_last_hint = true;
+    if (!(p->have_last_hint && p->last_hint_explicit == explicit_hint &&
+          pl_color_space_equal(&p->last_hint, &hint)))
+    {
+        p->last_hint = hint;
+        p->last_hint_explicit = explicit_hint;
+        p->have_last_hint = true;
 
-    MTLPixelFormat pf;
-    CFStringRef cs;
-    bool edr;
-    struct pl_color_space space;
-    choose_config(sw, csp, !explicit_hint, &pf, &cs, &edr, &space);
+        MTLPixelFormat pf;
+        CFStringRef cs;
+        bool edr;
+        struct pl_color_space space;
+        choose_config(sw, csp, !explicit_hint, &pf, &cs, &edr, &space);
 
-    const bool changed = p->pixel_format != pf || p->cs_name != cs ||
-                         p->edr != edr ||
-                         !pl_color_space_equal(&p->csp, &space);
-    p->pixel_format = pf;
-    p->cs_name = cs;
-    p->edr = edr;
-    p->csp = space;
+        const bool changed = p->pixel_format != pf || p->cs_name != cs ||
+                             p->edr != edr ||
+                             !pl_color_space_equal(&p->csp, &space);
+        p->pixel_format = pf;
+        p->cs_name = cs;
+        p->edr = edr;
+        p->csp = space;
 
-    if (changed) {
-        pl_fmt fmt = find_fmt_for_mtl(sw->gpu, pf, true);
-        PL_INFO(sw, "Metal swapchain config: %s, EDR %s, reporting "
-                "%s / %s", fmt ? fmt->name : "unsupported-format",
-                edr ? "on" : "off",
-                pl_color_primaries_name(space.primaries),
-                pl_color_transfer_name(space.transfer));
-    }
+        if (changed) {
+            pl_fmt fmt = find_fmt_for_mtl(sw->gpu, pf, true);
+            PL_INFO(sw, "Metal swapchain config: %s, EDR %s, reporting "
+                    "%s / %s", fmt ? fmt->name : "unsupported-format",
+                    edr ? "on" : "off",
+                    pl_color_primaries_name(space.primaries),
+                    pl_color_transfer_name(space.transfer));
+        }
 
-    // Only touch the layer when something changed; never mutate it while a
-    // drawable is alive.
-    if (changed || p->config_dirty) {
-        if (!p->drawable) {
-            apply_layer_config(sw);
-            p->config_dirty = false;
-        } else {
-            p->config_dirty = true;
+        // Only touch the layer when something changed; never mutate it while
+        // a drawable is alive.
+        if (changed || p->config_dirty) {
+            if (!p->drawable) {
+                apply_layer_config(sw);
+                p->config_dirty = false;
+            } else {
+                p->config_dirty = true;
+            }
         }
     }
+
+    mtl_sw_unlock(p);
+    mtl_sw_exit(p);
+    if (outer)
+        mtl_callbacks_pump(gpu);
 }
 
-static bool mtl_sw_start_frame(pl_swapchain sw, struct pl_swapchain_frame *out)
+static bool mtl_sw_start_frame(pl_swapchain sw,
+                               struct pl_swapchain_frame *out)
 {
-    struct pl_sw_metal *p = PL_PRIV(sw);
-
-    if (pl_gpu_is_failed(sw->gpu))
+    if (mtl_gpu_in_callback()) {
+        PL_ERR(sw, "Cannot start a Metal swapchain frame from a callback");
         return false;
+    }
+
+    pl_gpu gpu = sw->gpu;
+    struct pl_sw_metal *p;
+    if (!mtl_sw_enter(sw, &p))
+        return false;
+    bool outer = p->lock_depth == 1;
+    struct pl_gpu_metal *gp = PL_PRIV(gpu);
+
+    if (p->frame_locked) {
+        // Same-thread recursive start on an active frame.
+        PL_ERR(sw, "start_frame called with a frame already in progress");
+        mtl_sw_unlock(p);
+        mtl_sw_exit(p);
+        return false;
+    }
     if (p->drawable || p->fbo) {
         PL_ERR(sw, "start_frame called with a frame already in progress");
+        mtl_sw_unlock(p);
+        mtl_sw_exit(p);
+        if (outer)
+            mtl_callbacks_pump(gpu);
+        return false;
+    }
+
+    mtl_gpu_lock(gp);
+    bool failed = metal_is_failed(gp) || gp->destroying;
+    mtl_gpu_unlock(gp);
+    if (failed) {
+        mtl_sw_unlock(p);
+        mtl_sw_exit(p);
+        if (outer)
+            mtl_callbacks_pump(gpu);
         return false;
     }
 
     reap_pending_frames(sw);
-    mtl_drain_callbacks(sw->gpu);
 
     bool ok = false;
     @autoreleasepool {
@@ -1001,6 +1194,7 @@ static bool mtl_sw_start_frame(pl_swapchain sw, struct pl_swapchain_frame *out)
             p->config_dirty = false;
         }
 
+        // Keep swapchain lock across nextDrawable; do not hold GPU lock.
         CAMetalLayer *layer = sw_layer(p);
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) {
@@ -1027,8 +1221,16 @@ static bool mtl_sw_start_frame(pl_swapchain sw, struct pl_swapchain_frame *out)
                        mtex ? (unsigned long) mtex.pixelFormat : 0ul);
                 [drawable release];
             } else {
-                pl_tex fbo = mtl_tex_wrap_external(sw->gpu,
-                    (__bridge void *) mtex, fmt, PL_DEBUG_TAG);
+                // Hold GPU lock so nested tex creation cannot pump callbacks.
+                mtl_gpu_lock(gp);
+                pl_tex fbo = NULL;
+                if (!gp->destroying) {
+                    fbo = mtl_tex_wrap_external(gpu,
+                        (__bridge void *) mtex, fmt, PL_DEBUG_TAG);
+                    if (fbo)
+                        gp->active_frames++;
+                }
+                mtl_gpu_unlock(gp);
                 if (!fbo) {
                     PL_ERR(sw, "Failed wrapping CAMetalLayer drawable texture");
                     [drawable release];
@@ -1054,42 +1256,89 @@ static bool mtl_sw_start_frame(pl_swapchain sw, struct pl_swapchain_frame *out)
                         },
                         .color_space = p->csp,
                     };
+                    p->frame_locked = true;
                     ok = true;
                 }
             }
         }
     }
-    return ok;
+
+    if (!ok) {
+        mtl_sw_unlock(p);
+        mtl_sw_exit(p);
+        if (outer)
+            mtl_callbacks_pump(gpu);
+        return false;
+    }
+    // Lock remains held until submit_frame.
+    mtl_sw_exit(p);
+    return true;
 }
 
 static bool mtl_sw_submit_frame(pl_swapchain sw)
 {
-    struct pl_sw_metal *p = PL_PRIV(sw);
+    if (mtl_gpu_in_callback()) {
+        PL_ERR(sw, "Cannot submit a Metal swapchain frame from a callback");
+        return false;
+    }
+
+    pl_gpu gpu = sw->gpu;
+    struct pl_sw_metal *p;
+    if (!mtl_sw_enter(sw, &p))
+        return false;
+    if (!mtl_gpu_op_begin(gpu)) {
+        mtl_sw_unlock(p);
+        mtl_sw_exit(p);
+        return false;
+    }
+    struct pl_gpu_metal *gp = PL_PRIV(gpu);
+    bool owned = p->frame_locked;
+    bool ok = false;
+    bool presented = false;
+
     if (!p->fbo || !p->drawable) {
         PL_ERR(sw, "submit_frame called without an active frame");
-        return false;
+        goto out;
     }
     if (p->submitted) {
         PL_ERR(sw, "submit_frame called twice for the same frame");
-        return false;
+        goto out;
     }
     p->submitted = true;
-    return true;
-}
-
-static void mtl_sw_swap_buffers(pl_swapchain sw)
-{
-    struct pl_sw_metal *p = PL_PRIV(sw);
-    if (!p->drawable) {
-        PL_DEBUG(sw, "swap_buffers called without a started frame");
-        return;
-    }
 
     reap_pending_frames(sw);
 
-    pl_gpu gpu = sw->gpu;
-    id<MTLCommandQueue> queue = mtl_queue(gpu);
-    NSCondition *cond = sw_cond(p);
+    // Capture the frame generation before flush in case recovery restores it.
+    uint64_t frame_gen = 0;
+    if (p->fbo)
+        frame_gen = ((struct pl_tex_metal *) PL_PRIV(p->fbo))->last_gen;
+
+    // Flush pending GPU work before queuing presentation.
+    mtl_gpu_lock(gp);
+    bool gpu_destroying = gp->destroying;
+    if (!gpu_destroying)
+        mtl_gpu_flush(gpu);
+    mtl_gpu_unlock(gp);
+    if (gpu_destroying) {
+        PL_ERR(sw, "submit_frame called during GPU destruction");
+        goto out;
+    }
+
+    // Drop frames whose flushed GPU work failed or was discarded.
+    bool frame_failed = metal_is_failed(gp);
+    if (!frame_failed && frame_gen && metal_gen_failed(gp, frame_gen))
+        frame_failed = true;
+    if (!frame_failed && p->fbo) {
+        struct pl_tex_metal *fp = PL_PRIV(p->fbo);
+        if (fp->last_gen && metal_gen_failed(gp, fp->last_gen))
+            frame_failed = true;
+    }
+    if (frame_failed) {
+        PL_WARN(sw, "Metal swapchain: dropping frame whose GPU work failed "
+                "or was discarded");
+        ok = true;
+        goto out;
+    }
 
     // Find a free pending slot for this presented frame.
     struct mtl_sw_pending *slot = NULL;
@@ -1100,7 +1349,8 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
         }
     }
     if (!slot) {
-        // Wait for an outstanding frame and retry once.
+        // Fallback: keep swapchain lock; handler only needs cond.
+        NSCondition *cond = sw_cond(p);
         [cond lock];
         if (p->frames_in_flight > 0)
             [cond wait];
@@ -1114,61 +1364,26 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
         }
         if (!slot) {
             PL_ERR(sw, "No pending frame slot available; dropping frame");
-            if (p->fbo)
-                pl_tex_destroy(gpu, &p->fbo);
-            [(__bridge id<CAMetalDrawable>) p->drawable release];
-            p->drawable = NULL;
-            p->submitted = false;
-            return;
+            goto out;
         }
     }
 
-    bool presented = false;
+    {
+        NSCondition *cond = sw_cond(p);
+        id<MTLCommandQueue> queue = mtl_queue(gpu);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = queue ? [queue commandBuffer] : nil;
+            if (!cb) {
+                PL_ERR(sw, "Failed creating present command buffer");
+                goto out;
+            }
 
-    // Capture the frame's generation before flush: recovery may discard its
-    // pending work and restore an older committed generation.
-    struct pl_gpu_metal *gp = PL_PRIV(gpu);
-    uint64_t frame_gen = 0;
-    if (p->fbo)
-        frame_gen = ((struct pl_tex_metal *) PL_PRIV(p->fbo))->last_gen;
-
-    // Flush pending libplacebo work before committing the present buffer.
-    mtl_drain_callbacks(gpu);
-    pl_gpu_flush(gpu);
-
-    // Never present stale contents if flush failed or discarded this frame.
-    bool frame_failed = pl_gpu_is_failed(gpu);
-    if (!frame_failed && frame_gen && metal_gen_failed(gp, frame_gen))
-        frame_failed = true;
-    if (!frame_failed && p->fbo) {
-        struct pl_tex_metal *fp = PL_PRIV(p->fbo);
-        if (fp->last_gen && metal_gen_failed(gp, fp->last_gen))
-            frame_failed = true;
-    }
-    if (frame_failed) {
-        PL_WARN(sw, "Metal swapchain: dropping frame whose GPU work failed "
-                "or was discarded");
-        if (p->fbo)
-            pl_tex_destroy(gpu, &p->fbo);
-        if (p->drawable)
-            [(__bridge id<CAMetalDrawable>) p->drawable release];
-        p->drawable = NULL;
-        p->submitted = false;
-        return;
-    }
-
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = queue ? [queue commandBuffer] : nil;
-        if (!cb) {
-            PL_ERR(sw, "Failed creating present command buffer");
-        } else {
             // Retain cond for the handler; transfer the drawable's +1 to it.
             [cond retain];
             void *cond_ptr = p->cond;
             void *drawable_ptr = p->drawable;
             struct pl_sw_metal *pp = p;
             struct mtl_sw_pending *slot_ptr = slot;
-            void *slot_raw = (void *) slot_ptr;
             p->drawable = NULL;
 
             [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
@@ -1176,11 +1391,11 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
                 [(__bridge id<CAMetalDrawable>) drawable_ptr release];
                 NSCondition *cnd = (__bridge NSCondition *) cond_ptr;
                 struct pl_sw_metal *sp = (struct pl_sw_metal *) pp;
-                struct mtl_sw_pending *s = (struct mtl_sw_pending *) slot_raw;
+                struct mtl_sw_pending *s = (struct mtl_sw_pending *) slot_ptr;
                 [cnd lock];
                 s->completed = true;
                 sp->frames_in_flight--;
-                [cnd signal];
+                [cnd broadcast];
                 [cnd unlock];
                 [cnd release];
             }];
@@ -1214,27 +1429,88 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
             [cb presentDrawable:(__bridge id<CAMetalDrawable>) drawable_ptr];
             [cb commit];
             presented = true;
+            ok = true;
         }
     }
 
+out:
     if (!presented) {
-        // Present failed; release resources immediately.
-        if (p->fbo)
+        // The started frame is consumed even on failure/drop.
+        if (p->fbo) {
+            mtl_gpu_lock(gp);
             pl_tex_destroy(gpu, &p->fbo);
-        [(__bridge id<CAMetalDrawable>) p->drawable release];
-        p->drawable = NULL;
+            mtl_gpu_unlock(gp);
+        }
+        if (p->drawable) {
+            [(__bridge id<CAMetalDrawable>) p->drawable release];
+            p->drawable = NULL;
+        }
     }
     p->submitted = false;
-
-    if (presented) {
-        // Keep at most swapchain_depth presented frames outstanding; depth 1
-        // blocks until this frame completes.
-        [cond lock];
-        while (p->frames_in_flight >= p->swapchain_depth)
-            [cond wait];
-        [cond unlock];
-        reap_pending_frames(sw);
+    p->frame_locked = false;
+    if (owned) {
+        mtl_gpu_lock(gp);
+        pl_assert(gp->active_frames > 0);
+        gp->active_frames--;
+        mtl_gpu_unlock(gp);
     }
+    mtl_sw_unlock(p); // submit call lock
+    if (owned)
+        mtl_sw_unlock(p); // frame lock held since start_frame
+    mtl_sw_exit(p);
+    mtl_callbacks_pump(gpu);
+    mtl_gpu_op_end(gpu);
+    return ok;
+}
+
+static void mtl_sw_swap_buffers(pl_swapchain sw)
+{
+    pl_gpu gpu = sw->gpu;
+    struct pl_sw_metal *p;
+    if (!mtl_sw_enter(sw, &p))
+        return;
+    bool outer = p->lock_depth == 1;
+    if (p->frame_locked) {
+        // Same-thread recursive call before submit_frame; do not present.
+        PL_DEBUG(sw, "swap_buffers called before submit_frame");
+        mtl_sw_unlock(p);
+        mtl_sw_exit(p);
+        return;
+    }
+
+    reap_pending_frames(sw);
+
+    // Backpressure until frames_in_flight < swapchain_depth, releasing the
+    // swapchain lock while waiting.
+    NSCondition *cond = sw_cond(p);
+    for (;;) {
+        [cond lock];
+        if (p->destroying) {
+            [cond unlock];
+            mtl_sw_unlock(p);
+            mtl_sw_exit(p);
+            return;
+        }
+        if (p->frames_in_flight < p->swapchain_depth) {
+            [cond unlock];
+            break;
+        }
+        int depth = mtl_sw_suspend(p);
+        [cond wait];
+        [cond unlock];
+        mtl_sw_resume(p, depth);
+        if (p->destroying) {
+            mtl_sw_unlock(p);
+            mtl_sw_exit(p);
+            return;
+        }
+    }
+
+    reap_pending_frames(sw);
+    mtl_sw_unlock(p);
+    mtl_sw_exit(p);
+    if (outer)
+        mtl_callbacks_pump(gpu);
 }
 
 static const struct pl_sw_fns pl_fns_metal_sw = {
@@ -1250,7 +1526,7 @@ static const struct pl_sw_fns pl_fns_metal_sw = {
 
 // ------------------------------------------------------------- construction
 
-static pl_swapchain create_swapchain(pl_gpu gpu,
+static pl_swapchain mtl_create_swapchain_impl(pl_gpu gpu,
                                      const struct pl_metal_swapchain_params *params,
                                      void *layer_ptr)
 {
@@ -1266,7 +1542,15 @@ static pl_swapchain create_swapchain(pl_gpu gpu,
         return NULL;
     }
 
-    id<MTLDevice> dev = mtl_device(gpu);
+    struct pl_gpu_metal *gp = PL_PRIV(gpu);
+    mtl_gpu_lock(gp);
+    bool destroying = gp->destroying;
+    id<MTLDevice> dev = destroying ? nil : mtl_device(gpu);
+    mtl_gpu_unlock(gp);
+    if (destroying) {
+        PL_ERR(gpu, "pl_metal_create_swapchain: GPU is being destroyed");
+        return NULL;
+    }
     if (!dev) {
         PL_ERR(gpu, "pl_metal_create_swapchain: Metal device unavailable");
         return NULL;
@@ -1300,6 +1584,9 @@ static pl_swapchain create_swapchain(pl_gpu gpu,
         return NULL;
     }
     p->cond = (__bridge void *) cond; // owns +1
+    pl_mutex_init_type(&p->lock, PL_MUTEX_RECURSIVE);
+    p->lock_depth = 0;
+    atomic_init(&p->active, 0);
 
     p->layer = (__bridge void *) [layer retain]; // owns +1
     p->swapchain_depth = depth;
@@ -1348,6 +1635,24 @@ static pl_swapchain create_swapchain(pl_gpu gpu,
     }
     PL_INFO(sw, "Metal swapchain created: depth %d (max drawables %lu)",
             p->swapchain_depth, (unsigned long) layer.maximumDrawableCount);
+    mtl_gpu_lock(gp);
+    gp->live_swapchains++;
+    mtl_gpu_unlock(gp);
+    return sw;
+}
+
+static pl_swapchain create_swapchain(pl_gpu gpu,
+                                     const struct pl_metal_swapchain_params *params,
+                                     void *layer_ptr)
+{
+    if (!gpu)
+        return NULL;
+    if (!mtl_gpu_op_begin(gpu)) {
+        PL_ERR(gpu, "pl_metal_create_swapchain: GPU is being destroyed");
+        return NULL;
+    }
+    pl_swapchain sw = mtl_create_swapchain_impl(gpu, params, layer_ptr);
+    mtl_gpu_op_end(gpu);
     return sw;
 }
 
