@@ -1,0 +1,1078 @@
+/* Metal backend conformance tests.
+ *
+ * Exercises formats, buffers, textures, uploads, passes, timers, callbacks,
+ * swapchain behavior, and MetalFX through the public libplacebo API.
+ */
+
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <IOSurface/IOSurfaceRef.h>
+
+#include <unistd.h>
+
+#include "gpu_tests.h"
+#include "metal/gpu.h"
+#include "shaders.h"
+#include <libplacebo/dispatch.h>
+#include <libplacebo/metal.h>
+
+static void metal_queue_param_test(pl_log log, pl_metal metal)
+{
+    id<MTLDevice> dev = (__bridge id<MTLDevice>) metal->device;
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    REQUIRE(queue);
+
+    pl_metal m2 = pl_metal_create(log, pl_metal_params(
+        .device = metal->device,
+        .queue = (__bridge void *) queue,
+    ));
+    REQUIRE(m2);
+    REQUIRE(m2->queue == (__bridge void *) queue);
+    REQUIRE(m2->device == metal->device);
+    REQUIRE(pl_metal_get(m2->gpu) == m2);
+
+    pl_buf buf = pl_buf_create(m2->gpu, pl_buf_params(
+        .size = 16, .host_writable = true, .host_readable = true));
+    REQUIRE(buf);
+    static const uint32_t data[4] = { 1, 2, 3, 4 };
+    uint32_t out[4] = { 0 };
+    pl_buf_write(m2->gpu, buf, 0, data, sizeof(data));
+    REQUIRE(pl_buf_read(m2->gpu, buf, 0, out, sizeof(out)));
+    REQUIRE_MEMEQ(out, data, sizeof(out));
+    pl_buf_destroy(m2->gpu, &buf);
+
+    pl_metal_destroy(&m2);
+    REQUIRE(queue.retainCount == 1);
+    [queue release];
+    printf("metal: custom device/queue params ok\n");
+}
+
+static void metal_readwrite_tests(pl_gpu gpu)
+{
+    pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
+    REQUIRE(dp);
+    for (int i = 0; i < gpu->num_formats; i++) {
+        pl_fmt fmt = gpu->formats[i];
+        if (!(fmt->caps & PL_FMT_CAP_READWRITE) ||
+            fmt->type == PL_FMT_UINT || fmt->type == PL_FMT_SINT)
+            continue;
+        printf("metal: readwrite test %s\n", fmt->name);
+        pl_tex tex[2];
+        uint8_t px[2][4 * 4 * 16];
+        for (int j = 0; j < 2; j++) {
+            tex[j] = pl_tex_create(gpu, pl_tex_params(
+                .w = 4, .h = 4, .format = fmt, .storable = true,
+                .blit_dst = true, .host_readable = true));
+            REQUIRE(tex[j]);
+            pl_tex_clear(gpu, tex[j], (float[4]) { 1.0f, 1.0f, 1.0f, 1.0f });
+            pl_shader sh = pl_dispatch_begin(dp);
+            REQUIRE(sh_try_compute(sh, 4, 4, false, 0));
+            ident_t img = sh_desc(sh, (struct pl_shader_desc) {
+                .binding.object = tex[j],
+                .desc = {
+                    .name = "img",
+                    .type = PL_DESC_STORAGE_IMG,
+                    .access = j == 0 ? PL_DESC_ACCESS_READWRITE
+                                     : PL_DESC_ACCESS_WRITEONLY,
+                },
+            });
+            GLSL("ivec2 pos = ivec2(gl_GlobalInvocationID.xy);\n");
+            if (j == 0)
+                GLSL("imageStore("$", pos, imageLoad("$", pos) * vec4(0.5));\n",
+                     img, img);
+            else
+                GLSL("imageStore("$", pos, vec4(0.5));\n", img);
+            REQUIRE(pl_dispatch_compute(dp, pl_dispatch_compute_params(
+                .shader = &sh, .dispatch_size = { 1, 1, 1 })));
+            REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+                .tex = tex[j], .ptr = px[j])));
+        }
+        REQUIRE_MEMEQ(px[0], px[1], 4 * 4 * fmt->texel_size);
+        pl_tex_destroy(gpu, &tex[0]);
+        pl_tex_destroy(gpu, &tex[1]);
+    }
+    pl_dispatch_destroy(&dp);
+}
+
+static void metal_vertex_format_tests(pl_gpu gpu)
+{
+    pl_fmt fbo_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+                                 PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+    pl_fmt pos_fmt = pl_find_vertex_fmt(gpu, PL_FMT_FLOAT, 2);
+    REQUIRE(fbo_fmt && pos_fmt);
+    pl_tex fbo = pl_tex_create(gpu, pl_tex_params(
+        .w = 4, .h = 4, .format = fbo_fmt, .renderable = true,
+        .host_readable = true));
+    REQUIRE(fbo);
+
+    static const uint16_t halfs[4] = { 0x3400, 0x3800, 0x3A00, 0x3C00 };
+    int tested = 0;
+    for (int f = 0; f < gpu->num_formats; f++) {
+        pl_fmt fmt = gpu->formats[f];
+        if (!(fmt->caps & PL_FMT_CAP_VERTEX))
+            continue;
+        int n = fmt->num_components, bits = fmt->component_depth[0];
+        struct { float pos[2]; uint8_t attr[16]; } verts[3] = {
+            {{ -1, -1 }}, {{ 3, -1 }}, {{ -1, 3 }},
+        };
+        float expect[4] = { 0 };
+        for (int i = 0; i < n; i++) {
+            REQUIRE_CMP(fmt->component_depth[i], ==, bits, "d");
+            uint32_t raw;
+            float val;
+            switch (fmt->type) {
+            case PL_FMT_UNORM:
+                raw = (i + 1u) << (bits - 3);
+                val = raw / (float) ((1ull << bits) - 1);
+                break;
+            case PL_FMT_SNORM:
+                raw = (i + 1u) << (bits - 4);
+                val = raw / (float) ((1ull << (bits - 1)) - 1);
+                break;
+            case PL_FMT_UINT:  raw = i + 1;              val = i + 1.0f; break;
+            case PL_FMT_SINT:  raw = (uint32_t) -(i + 1); val = -(i + 1.0f); break;
+            case PL_FMT_FLOAT:
+                val = 0.25f * (i + 1);
+                if (bits == 16) raw = halfs[i]; else memcpy(&raw, &val, sizeof(raw));
+                break;
+            default: pl_unreachable();
+            }
+            for (int v = 0; v < 3; v++)
+                memcpy(&verts[v].attr[i * bits / 8], &raw, bits / 8);
+            expect[fmt->sample_order[i]] = val;
+        }
+
+        bool integer = fmt->type == PL_FMT_UINT || fmt->type == PL_FMT_SINT;
+        static const char *widen[] = { NULL, "float(val), 0.0, 0.0, 0.0",
+            "vec2(val), 0.0, 0.0", "vec3(val), 0.0", "vec4(val)" };
+        char vert[512], frag[512];
+        snprintf(vert, sizeof(vert),
+                 "#version 450\n"
+                 "layout(location=0) in vec2 pos;\n"
+                 "layout(location=1) in %s attr;\n"
+                 "layout(location=0) out %s%s val;\n"
+                 "void main() { gl_Position = vec4(pos, 0.0, 1.0); val = attr; }\n",
+                 fmt->glsl_type, integer ? "flat " : "", fmt->glsl_type);
+        snprintf(frag, sizeof(frag),
+                 "#version 450\n"
+                 "layout(location=0) in %s%s val;\n"
+                 "layout(location=0) out vec4 out_color;\n"
+                 "void main() { out_color = vec4(%s); }\n",
+                 integer ? "flat " : "", fmt->glsl_type, widen[n]);
+
+        pl_pass pass = pl_pass_create(gpu, pl_pass_params(
+            .type = PL_PASS_RASTER, .target_format = fbo_fmt,
+            .vertex_shader = vert, .glsl_shader = frag,
+            .vertex_type = PL_PRIM_TRIANGLE_LIST,
+            .vertex_stride = sizeof(verts[0]),
+            .num_vertex_attribs = 2,
+            .vertex_attribs = (struct pl_vertex_attrib[]) {
+                { .name = "pos",  .fmt = pos_fmt, .location = 0 },
+                { .name = "attr", .fmt = fmt, .location = 1,
+                  .offset = offsetof(__typeof__(verts[0]), attr) },
+            },
+        ));
+        REQUIRE(pass);
+        pl_pass_run(gpu, pl_pass_run_params(
+            .pass = pass, .target = fbo, .vertex_count = 3,
+            .vertex_data = verts));
+        float out[4 * 4 * 4];
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = fbo, .ptr = out)));
+        for (int c = 0; c < 4; c++)
+            REQUIRE_FEQ(out[c], expect[c], 1e-4);
+        pl_pass_destroy(gpu, &pass);
+        tested++;
+    }
+    printf("metal: %d vertex formats checked\n", tested);
+    REQUIRE_CMP(tested, >, 0, "d");
+    pl_tex_destroy(gpu, &fbo);
+}
+
+static void metal_iosurface_tests(pl_gpu gpu)
+{
+    enum { W = 8, H = 8, BPE = 4, SIZE = W * H * BPE };
+    CFMutableDictionaryRef props =
+        CFDictionaryCreateMutable(kCFAllocatorDefault, 4,
+                                  &kCFTypeDictionaryKeyCallBacks,
+                                  &kCFTypeDictionaryValueCallBacks);
+    REQUIRE(props);
+    const struct { const CFStringRef key; int value; } ints[] = {
+        { kIOSurfaceWidth, W },
+        { kIOSurfaceHeight, H },
+        { kIOSurfaceBytesPerElement, BPE },
+        { kIOSurfacePixelFormat, 'BGRA' },
+    };
+    for (size_t i = 0; i < PL_ARRAY_SIZE(ints); i++) {
+        CFNumberRef num = CFNumberCreate(kCFAllocatorDefault,
+                                         kCFNumberIntType, &ints[i].value);
+        CFDictionarySetValue(props, ints[i].key, num);
+        CFRelease(num);
+    }
+    IOSurfaceRef surf = IOSurfaceCreate(props);
+    CFRelease(props);
+    if (!surf) {
+        printf("metal: IOSurfaceCreate failed - skipping\n");
+        return;
+    }
+
+    uint8_t expected[SIZE];
+    for (int i = 0; i < SIZE; i++)
+        expected[i] = (uint8_t) (i * 7 + 1);
+    REQUIRE(IOSurfaceLock(surf, 0, NULL) == 0);
+    uint8_t *base = IOSurfaceGetBaseAddress(surf);
+    size_t stride = IOSurfaceGetBytesPerRow(surf);
+    for (int y = 0; y < H; y++)
+        memcpy(base + y * stride, expected + y * W * BPE, W * BPE);
+    REQUIRE(IOSurfaceUnlock(surf, 0, NULL) == 0);
+
+    pl_fmt fmt = pl_find_named_fmt(gpu, "bgra8");
+    REQUIRE(fmt);
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = fmt,
+        .import_handle = PL_HANDLE_IOSURFACE,
+        .shared_mem = { .handle = { .handle = surf } },
+        .sampleable = true,
+        .host_readable = true,
+    ));
+    if (tex) {
+        uint8_t readback[SIZE] = { 0 };
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = readback)));
+        REQUIRE_MEMEQ(expected, readback, sizeof(expected));
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: IOSurface import ok\n");
+    } else {
+        printf("metal: IOSurface import failed - skipping\n");
+    }
+    CFRelease(surf);
+}
+
+static float half_to_float(uint16_t h)
+{
+    uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1f;
+    uint32_t mant = h & 0x3ff;
+    uint32_t f;
+    if (exp == 0) {
+        if (!mant) {
+            f = sign;
+        } else {
+            exp = 127 - 15 + 1;
+            while (!(mant & 0x400)) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x3ff;
+            f = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 0x1f) {
+        f = sign | 0x7f800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+static void metal_fx_tests(pl_gpu gpu)
+{
+    enum { IN = 16, OUT = 32 };
+    pl_fmt fmt = pl_find_named_fmt(gpu, "rgba16hf");
+    REQUIRE(fmt);
+
+    pl_tex src = pl_tex_create(gpu, pl_tex_params(
+        .w = IN, .h = IN, .format = fmt,
+        .sampleable = true,
+        .host_writable = true,
+    ));
+    REQUIRE(src);
+
+    uint16_t pixels[IN * IN * 4];
+    for (int i = 0; i < IN * IN; i++) {
+        pixels[i * 4 + 0] = 0x3800; // 0.5
+        pixels[i * 4 + 1] = 0x3800;
+        pixels[i * 4 + 2] = 0x3800;
+        pixels[i * 4 + 3] = 0x3C00; // 1.0
+    }
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = src, .ptr = pixels)));
+
+    // No host flags/initial data/export => MTLStorageModePrivate.
+    pl_tex dst = pl_tex_create(gpu, pl_tex_params(
+        .w = OUT, .h = OUT, .format = fmt,
+        .storable = true, .renderable = true, .blit_src = true,
+    ));
+    REQUIRE(dst);
+    id<MTLTexture> dst_mtex =
+        (__bridge id<MTLTexture>) ((struct pl_tex_metal *) PL_PRIV(dst))->tex;
+    REQUIRE(dst_mtex);
+    REQUIRE(dst_mtex.storageMode == MTLStorageModePrivate);
+
+    pl_metal_fx fx = pl_metal_fx_create(pl_metal_get(gpu),
+        pl_metal_fx_params(
+            .input_w = IN, .input_h = IN,
+            .output_w = OUT, .output_h = OUT,
+            .input_format = fmt, .output_format = fmt,
+            .color = { .transfer = PL_COLOR_TRC_SRGB },
+        ));
+    if (!fx) {
+        printf("metal: MetalFX spatial scaler unavailable - skipping\n");
+        pl_tex_destroy(gpu, &dst);
+        pl_tex_destroy(gpu, &src);
+        return;
+    }
+
+    if (!pl_metal_fx_upscale(fx, gpu, src, dst)) {
+        printf("metal: MetalFX upscale unsupported - skipping\n");
+        pl_metal_fx_destroy(&fx);
+        pl_tex_destroy(gpu, &dst);
+        pl_tex_destroy(gpu, &src);
+        return;
+    }
+
+    pl_tex out = pl_tex_create(gpu, pl_tex_params(
+        .w = OUT, .h = OUT, .format = fmt,
+        .blit_dst = true, .host_readable = true,
+    ));
+    REQUIRE(out);
+    pl_tex_blit(gpu, pl_tex_blit_params(.src = dst, .dst = out));
+
+    uint16_t readback[OUT * OUT * 4] = { 0 };
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = out, .ptr = readback)));
+
+    int cx = OUT / 2, cy = OUT / 2;
+    uint16_t *c = &readback[(cy * OUT + cx) * 4];
+    float r = half_to_float(c[0]), g = half_to_float(c[1]),
+          b = half_to_float(c[2]), a = half_to_float(c[3]);
+    printf("metal: MetalFX center pixel = (%.3f, %.3f, %.3f, %.3f)\n",
+           r, g, b, a);
+    REQUIRE(fabsf(r - 0.5f) < 0.1f);
+    REQUIRE(fabsf(g - 0.5f) < 0.1f);
+    REQUIRE(fabsf(b - 0.5f) < 0.1f);
+    REQUIRE(a > 0.9f);
+
+    pl_tex_destroy(gpu, &out);
+    pl_metal_fx_destroy(&fx);
+    pl_tex_destroy(gpu, &dst);
+    pl_tex_destroy(gpu, &src);
+    printf("metal: MetalFX spatial upscale ok\n");
+}
+
+static uint64_t metal_wait_timer(pl_gpu gpu, pl_timer timer)
+{
+    uint64_t ns = 0;
+    for (int i = 0; i < 10000 && !ns; i++) {
+        ns = pl_timer_query(gpu, timer);
+        if (!ns)
+            usleep(100);
+    }
+    return ns;
+}
+
+static pl_pass metal_simple_pass(pl_gpu gpu)
+{
+    static const char *vert =
+        "#version 450\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *frag =
+        "#version 450\n"
+        "layout(location = 0) out vec4 color;\n"
+        "void main() { color = vec4(0.25, 0.5, 0.75, 1.0); }\n";
+    struct pl_vertex_attrib attr = {
+        .name = "pos",
+        .fmt = pl_find_named_fmt(gpu, "rg32f"),
+        .offset = 0,
+        .location = 0,
+    };
+    return pl_pass_create(gpu, pl_pass_params(
+        .type = PL_PASS_RASTER,
+        .glsl_shader = frag,
+        .vertex_shader = vert,
+        .vertex_type = PL_PRIM_TRIANGLE_LIST,
+        .vertex_attribs = &attr,
+        .num_vertex_attribs = 1,
+        .vertex_stride = 2 * sizeof(float),
+        .target_format = pl_find_named_fmt(gpu, "rgba8"),
+    ));
+}
+
+static void metal_timer_tests(pl_gpu gpu)
+{
+    enum { W = 8, H = 8 };
+    pl_tex target = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H,
+        .format = pl_find_named_fmt(gpu, "rgba8"),
+        .renderable = true,
+        .host_readable = true,
+    ));
+    REQUIRE(target);
+    pl_pass pass = metal_simple_pass(gpu);
+    REQUIRE(pass);
+
+    static const float verts[6] = { -1, -1,  3, -1,  -1, 3 };
+    struct pl_pass_run_params rp = {
+        .pass = pass,
+        .target = target,
+        .vertex_count = 3,
+        .vertex_data = verts,
+        .viewport = { 0, 0, W, H },
+        .scissors = { 0, 0, W, H },
+    };
+
+    // Completion-driven sample after an explicit flush.
+    pl_timer timer = pl_timer_create(gpu);
+    REQUIRE(timer);
+    rp.timer = timer;
+    pl_pass_run(gpu, &rp);
+    pl_gpu_flush(gpu);
+    uint64_t ns_flush = metal_wait_timer(gpu, timer);
+    printf("metal: timer sample after flush = %llu ns\n",
+           (unsigned long long) ns_flush);
+    REQUIRE(ns_flush > 0);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+
+    // Subsequent pass + finish yields another sample, then drains empty.
+    pl_pass_run(gpu, &rp);
+    pl_gpu_finish(gpu);
+    uint64_t ns_finish = metal_wait_timer(gpu, timer);
+    printf("metal: timer sample after finish = %llu ns\n",
+           (unsigned long long) ns_finish);
+    REQUIRE(ns_finish > 0);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+
+    // Reusing a timer twice within one command buffer must not duplicate.
+    pl_pass_run(gpu, &rp);
+    pl_pass_run(gpu, &rp);
+    pl_gpu_finish(gpu);
+    REQUIRE(metal_wait_timer(gpu, timer) > 0);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+    pl_timer_destroy(gpu, &timer);
+
+    // Destroy a timer before its command buffer is committed.
+    pl_timer rp_timer = pl_timer_create(gpu);
+    REQUIRE(rp_timer);
+    rp.timer = rp_timer;
+    pl_pass_run(gpu, &rp);
+    pl_timer_destroy(gpu, &rp_timer);
+    pl_gpu_finish(gpu);
+
+    // Destroy a timer after commit while completion handler may still run.
+    pl_timer inflight = pl_timer_create(gpu);
+    REQUIRE(inflight);
+    rp.timer = inflight;
+    pl_pass_run(gpu, &rp);
+    pl_gpu_flush(gpu);
+    pl_timer_destroy(gpu, &inflight);
+    uint8_t px[W * H * 4];
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = target, .ptr = px,
+    )));
+    usleep(10000);
+
+    pl_pass_destroy(gpu, &pass);
+    pl_tex_destroy(gpu, &target);
+    printf("metal: timer completion/ring/in-flight-destroy ok\n");
+}
+
+static void metal_upload_tests(pl_gpu gpu)
+{
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    enum { W = 8, H = 8 };
+
+    // Host-writable-only texture is private storage and uploaded via blit.
+    {
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .sampleable = true, .blit_src = true,
+            .host_writable = true,
+        ));
+        REQUIRE(tex);
+        id<MTLTexture> mt = (__bridge id<MTLTexture>)
+            ((struct pl_tex_metal *) PL_PRIV(tex))->tex;
+        REQUIRE(mt.storageMode == MTLStorageModePrivate);
+
+        enum { PITCH = W * 4 + 16 };
+        uint8_t src[H * PITCH];
+        uint8_t expect[W * H * 4];
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                uint8_t *p = &src[y * PITCH + x * 4];
+                p[0] = (uint8_t) (x * 17 + y * 3);
+                p[1] = (uint8_t) (y * 29 + x);
+                p[2] = (uint8_t) (x ^ (y * 11));
+                p[3] = 255;
+                memcpy(&expect[(y * W + x) * 4], p, 4);
+            }
+        }
+
+        pl_timer timer = pl_timer_create(gpu);
+        REQUIRE(timer);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = src, .row_pitch = PITCH, .timer = timer,
+        )));
+
+        pl_tex dst = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .blit_dst = true, .host_readable = true,
+        ));
+        REQUIRE(dst);
+        pl_tex_blit(gpu, pl_tex_blit_params(.src = tex, .dst = dst));
+        uint8_t out[W * H * 4] = { 0 };
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = dst, .ptr = out,
+        )));
+        REQUIRE_MEMEQ(expect, out, sizeof(out));
+        REQUIRE(metal_wait_timer(gpu, timer) > 0);
+        pl_timer_destroy(gpu, &timer);
+        pl_tex_destroy(gpu, &dst);
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: private-storage staged upload ok\n");
+    }
+
+    // Direct buffer-source upload into a sub-rectangle with padded pitch.
+    {
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .renderable = true, .blit_dst = true,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        pl_tex_clear(gpu, tex, (float[4]) { 0, 0, 0, 0 });
+
+        enum { X0 = 2, Y0 = 3, RW = 4, RH = 4, PITCH = 32, OFF = 64 };
+        uint8_t src[OFF + RH * PITCH];
+        memset(src, 0, sizeof(src));
+        for (int y = 0; y < RH; y++) {
+            for (int x = 0; x < RW; x++) {
+                uint8_t *p = &src[OFF + y * PITCH + x * 4];
+                p[0] = (uint8_t) (50 + x * 10);
+                p[1] = (uint8_t) (100 + y * 20);
+                p[2] = 200;
+                p[3] = 255;
+            }
+        }
+
+        pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(buf);
+        pl_buf_write(gpu, buf, OFF, src + OFF, RH * PITCH);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .buf = buf, .buf_offset = OFF,
+            .rc = { .x0 = X0, .y0 = Y0, .x1 = X0 + RW, .y1 = Y0 + RH },
+            .row_pitch = PITCH, .depth_pitch = RH * PITCH,
+        )));
+
+        uint8_t out[W * H * 4] = { 0 };
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                uint8_t *p = &out[(y * W + x) * 4];
+                if (x >= X0 && x < X0 + RW && y >= Y0 && y < Y0 + RH) {
+                    uint8_t *e = &src[OFF + (y - Y0) * PITCH + (x - X0) * 4];
+                    REQUIRE_MEMEQ(p, e, 4);
+                } else {
+                    REQUIRE(p[0] == 0 && p[1] == 0 && p[2] == 0 &&
+                            p[3] == 0);
+                }
+            }
+        }
+        pl_buf_destroy(gpu, &buf);
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: buffer-source subrect upload ok\n");
+    }
+
+    // 3D upload with padded row/depth pitches.
+    {
+        enum { DW = 4, DH = 4, DD = 4, RP = 32, DP = 5 * RP };
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = DW, .h = DH, .d = DD, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        uint8_t src[DD * DP];
+        memset(src, 0, sizeof(src));
+        for (int z = 0; z < DD; z++) {
+            for (int y = 0; y < DH; y++) {
+                for (int x = 0; x < DW; x++) {
+                    uint8_t *p = &src[z * DP + y * RP + x * 4];
+                    p[0] = (uint8_t) (x * 40 + z);
+                    p[1] = (uint8_t) (y * 30 + z * 5);
+                    p[2] = (uint8_t) (x * 7 + y * 9 + z * 13);
+                    p[3] = 255;
+                }
+            }
+        }
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = src, .row_pitch = RP, .depth_pitch = DP,
+        )));
+        uint8_t out[DW * DH * DD * 4] = { 0 };
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        for (int z = 0; z < DD; z++) {
+            for (int y = 0; y < DH; y++) {
+                for (int x = 0; x < DW; x++) {
+                    uint8_t *p = &out[((z * DH + y) * DW + x) * 4];
+                    uint8_t *e = &src[z * DP + y * RP + x * 4];
+                    REQUIRE_MEMEQ(p, e, 4);
+                }
+            }
+        }
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: 3D padded-pitch upload ok\n");
+    }
+}
+
+struct metal_cb_ctx {
+    int count;
+};
+
+static void metal_cb_increment(void *priv)
+{
+    struct metal_cb_ctx *ctx = priv;
+    ctx->count++;
+}
+
+static void metal_callback_tests(pl_gpu gpu)
+{
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    enum { W = 8, H = 8 };
+
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = rgba8,
+        .host_writable = true, .host_readable = true,
+    ));
+    REQUIRE(tex);
+
+    uint8_t src[W * H * 4];
+    for (int i = 0; i < (int) sizeof(src); i++)
+        src[i] = (uint8_t) (i * 13 + 7);
+
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(src),
+        .host_writable = true, .host_readable = true,
+    ));
+    REQUIRE(buf);
+    pl_buf_write(gpu, buf, 0, src, sizeof(src));
+
+    struct metal_cb_ctx ctx = { 0 };
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex, .buf = buf,
+        .callback = metal_cb_increment, .priv = &ctx,
+    )));
+    REQUIRE(ctx.count == 0); // buffer-source callbacks are deferred
+
+    // Destroy the source buffer immediately while the upload is still pending;
+    // Metal must retain the MTLBuffer until the blit completes.
+    pl_buf_destroy(gpu, &buf);
+    pl_gpu_flush(gpu);
+    REQUIRE(ctx.count == 0);
+
+    uint8_t out[W * H * 4] = { 0 };
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = out,
+    )));
+    REQUIRE_MEMEQ(src, out, sizeof(out));
+    REQUIRE(ctx.count == 1);
+
+    // Further GPU entry points must not double-invoke the callback.
+    pl_gpu_flush(gpu);
+    pl_gpu_finish(gpu);
+    REQUIRE(ctx.count == 1);
+
+    // Buffer reuse after callback completes produces correct results.
+    buf = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(src),
+        .host_writable = true, .host_readable = true,
+    ));
+    REQUIRE(buf);
+    for (int i = 0; i < (int) sizeof(src); i++)
+        src[i] = (uint8_t) (255 - i);
+    pl_buf_write(gpu, buf, 0, src, sizeof(src));
+    struct metal_cb_ctx ctx2 = { 0 };
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex, .buf = buf,
+        .callback = metal_cb_increment, .priv = &ctx2,
+    )));
+    REQUIRE(ctx2.count == 0);
+    memset(out, 0, sizeof(out));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = out,
+    )));
+    REQUIRE_MEMEQ(src, out, sizeof(out));
+    REQUIRE(ctx2.count == 1);
+    pl_buf_destroy(gpu, &buf);
+
+    // Rapid create/upload/destroy (some mid-batch, some committed in flight)
+    // stresses command-buffer resource retention and callback lifetimes.
+    struct metal_cb_ctx many = { 0 };
+    enum { ITERS = 16 };
+    for (int i = 0; i < ITERS; i++) {
+        pl_tex t = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true,
+        ));
+        REQUIRE(t);
+        pl_buf b = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true,
+        ));
+        REQUIRE(b);
+        pl_buf_write(gpu, b, 0, src, sizeof(src));
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = t, .buf = b,
+            .callback = metal_cb_increment, .priv = &many,
+        )));
+        if (i & 1)
+            pl_gpu_flush(gpu);
+        pl_tex_destroy(gpu, &t);
+        pl_buf_destroy(gpu, &b);
+    }
+    pl_gpu_finish(gpu);
+    REQUIRE(many.count == ITERS);
+    REQUIRE(ctx.count == 1 && ctx2.count == 1);
+
+    pl_tex_destroy(gpu, &tex);
+    printf("metal: deferred buffer-source callbacks + destroy retention ok\n");
+}
+
+static void metal_callback_destroy_test(pl_log log)
+{
+    pl_metal m = pl_metal_create(log, NULL);
+    if (!m) {
+        printf("metal: no Metal device for callback destroy test - skipping\n");
+        return;
+    }
+    pl_gpu gpu = m->gpu;
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 4, .h = 4, .format = rgba8,
+        .host_writable = true, .host_readable = true,
+    ));
+    REQUIRE(tex);
+    uint8_t pixels[4 * 4 * 4];
+    for (int i = 0; i < (int) sizeof(pixels); i++)
+        pixels[i] = (uint8_t) (i + 1);
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(pixels),
+        .host_writable = true,
+    ));
+    REQUIRE(buf);
+    pl_buf_write(gpu, buf, 0, pixels, sizeof(pixels));
+
+    struct metal_cb_ctx ctx = { 0 };
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex, .buf = buf,
+        .callback = metal_cb_increment, .priv = &ctx,
+    )));
+    REQUIRE(ctx.count == 0);
+    pl_gpu_flush(gpu);
+    REQUIRE(ctx.count == 0);
+    pl_tex_destroy(gpu, &tex);
+    pl_buf_destroy(gpu, &buf);
+
+    // Destroy with the callback still in flight: destroy must wait for the
+    // committed work and drain the callback exactly once.
+    pl_metal_destroy(&m);
+    REQUIRE(ctx.count == 1);
+
+    printf("metal: destroy-with-in-flight callback ok\n");
+}
+
+int main()
+{
+    pl_log log = pl_test_logger();
+
+    pl_metal metal = pl_metal_create(log, NULL);
+    if (!metal) {
+        // pl_metal_create needs an Apple7+ Metal device and a SPIR-V compiler
+        // (libshaderc/glslang) for the GLSL → SPIR-V step.
+        printf("no Metal device or SPIR-V compiler available — skipping\n");
+        pl_log_destroy(&log);
+        return SKIP;
+    }
+    pl_gpu gpu = metal->gpu;
+    REQUIRE(gpu);
+    REQUIRE(pl_metal_get(gpu) == metal);
+    REQUIRE(metal->device);
+    REQUIRE(metal->queue);
+
+    // Format table registered + survived pl_gpu_finalize() validation.
+    REQUIRE(gpu->num_formats > 0);
+    printf("metal: %d formats registered\n", gpu->num_formats);
+
+    // Named lookups the renderer relies on must resolve.
+    REQUIRE(pl_find_named_fmt(gpu, "r8"));
+    REQUIRE(pl_find_named_fmt(gpu, "rgba8"));
+    REQUIRE(pl_find_named_fmt(gpu, "rgba16hf"));
+    pl_fmt rgb10a2 = pl_find_named_fmt(gpu, "rgb10a2");
+    pl_fmt bgr10a2 = pl_find_named_fmt(gpu, "bgr10a2");
+    REQUIRE(rgb10a2);
+    REQUIRE(bgr10a2);
+    REQUIRE(bgr10a2->sample_order[0] == 2);
+    REQUIRE(bgr10a2->sample_order[1] == 1);
+    REQUIRE(bgr10a2->sample_order[2] == 0);
+
+    // Sampleable+renderable rgba8 is the renderer's workhorse format.
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8->caps & PL_FMT_CAP_SAMPLEABLE);
+    REQUIRE(rgba8->caps & PL_FMT_CAP_RENDERABLE);
+    REQUIRE(rgba8->caps & PL_FMT_CAP_LINEAR);
+
+    // ---- buffer round-trip (gpu_tex.m: buf_create/write/read) ----
+    {
+        uint8_t src[256], dst[256];
+        for (int i = 0; i < 256; i++)
+            src[i] = (uint8_t) (i ^ 0x5a);
+        pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true,
+            .host_readable = true,
+        ));
+        REQUIRE(buf);
+        pl_buf_write(gpu, buf, 0, src, sizeof(src));
+        memset(dst, 0, sizeof(dst));
+        REQUIRE(pl_buf_read(gpu, buf, 0, dst, sizeof(dst)));
+        REQUIRE_MEMEQ(src, dst, sizeof(src));
+        pl_buf_destroy(gpu, &buf);
+        printf("metal: buffer round-trip ok\n");
+    }
+
+    // ---- texture round-trip (gpu_tex.m: tex_create/upload/download) ----
+    {
+        const int W = 4, H = 4;
+        uint8_t src[W * H * 4], dst[W * H * 4];
+        for (int i = 0; i < W * H * 4; i++)
+            src[i] = (uint8_t) (i * 7 + 3);
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H,
+            .format = rgba8,
+            .sampleable = true,
+            .host_writable = true,
+            .host_readable = true,
+        ));
+        REQUIRE(tex);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex,
+            .ptr = src,
+        )));
+        memset(dst, 0, sizeof(dst));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex,
+            .ptr = dst,
+        )));
+        REQUIRE_MEMEQ(src, dst, sizeof(src));
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: texture round-trip ok\n");
+    }
+
+    // ---- render round-trip: GLSL → SPIR-V → MSL → PSO → draw → readback ----
+    {
+        const int W = 8, H = 8;
+        pl_tex target = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H,
+            .format = rgba8,
+            .renderable = true,
+            .host_readable = true,
+        ));
+        REQUIRE(target);
+
+        static const char *vert =
+            "#version 450\n"
+            "layout(location = 0) in vec2 pos;\n"
+            "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        static const char *frag =
+            "#version 450\n"
+            "layout(location = 0) out vec4 color;\n"
+            "void main() { color = vec4(0.25, 0.5, 0.75, 1.0); }\n";
+
+        struct pl_vertex_attrib attr = {
+            .name = "pos",
+            .fmt = pl_find_named_fmt(gpu, "rg32f"),
+            .offset = 0,
+            .location = 0,
+        };
+        pl_pass pass = pl_pass_create(gpu, pl_pass_params(
+            .type = PL_PASS_RASTER,
+            .glsl_shader = frag,
+            .vertex_shader = vert,
+            .vertex_type = PL_PRIM_TRIANGLE_LIST,
+            .vertex_attribs = &attr,
+            .num_vertex_attribs = 1,
+            .vertex_stride = 2 * sizeof(float),
+            .target_format = rgba8,
+        ));
+        REQUIRE(pass);
+        printf("metal: render pass created (GLSL→MSL→PSO ok)\n");
+
+        // Time the pass with a pl_timer (GPU timestamps via completion handler).
+        pl_timer timer = pl_timer_create(gpu);
+        REQUIRE(timer);
+
+        // Oversized triangle covering the whole [-1,1] clip square.
+        static const float verts[6] = { -1, -1,  3, -1,  -1, 3 };
+        pl_pass_run(gpu, pl_pass_run_params(
+            .pass = pass,
+            .target = target,
+            .vertex_count = 3,
+            .vertex_data = verts,
+            .viewport = {0, 0, W, H},
+            .scissors = {0, 0, W, H},
+            .timer = timer,
+        ));
+
+        uint8_t px[W * H * 4];
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = target, .ptr = px,
+        )));
+
+        // The completion handler that publishes the timing fires asynchronously
+        // shortly after the command buffer completes — drain with a bounded poll.
+        pl_gpu_finish(gpu);
+        uint64_t gpu_ns = 0;
+        for (int i = 0; i < 10000 && !gpu_ns; i++)
+            gpu_ns = pl_timer_query(gpu, timer);
+        printf("metal: render pass GPU time = %llu ns\n",
+               (unsigned long long) gpu_ns);
+        REQUIRE(gpu_ns > 0);
+        // Ring is drained: the next query yields no further result.
+        REQUIRE(pl_timer_query(gpu, timer) == 0);
+        pl_timer_destroy(gpu, &timer);
+        // Expect ~ (0.25, 0.5, 0.75, 1.0) * 255 = (64, 128, 191, 255).
+        printf("metal: rendered pixel[0] = (%d,%d,%d,%d) expect ~(64,128,191,255)\n",
+               px[0], px[1], px[2], px[3]);
+        REQUIRE(abs((int) px[0] - 64)  <= 2);
+        REQUIRE(abs((int) px[1] - 128) <= 2);
+        REQUIRE(abs((int) px[2] - 191) <= 2);
+        REQUIRE(px[3] == 255);
+
+        pl_pass_destroy(gpu, &pass);
+        pl_tex_destroy(gpu, &target);
+        printf("metal: render round-trip ok\n");
+    }
+
+    // ---- MTL_TEX export/import round-trip ----
+    {
+        const int W = 4, H = 4;
+        uint8_t src[W * H * 4], dst[W * H * 4];
+        for (int i = 0; i < W * H * 4; i++)
+            src[i] = (uint8_t) (i * 3 + 11);
+        pl_tex exp = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H,
+            .format = rgba8,
+            .export_handle = PL_HANDLE_MTL_TEX,
+            .sampleable = true,
+            .renderable = true,
+            .blit_src = true,
+            .blit_dst = true,
+            .host_writable = true,
+            .host_readable = true,
+        ));
+        REQUIRE(exp);
+        REQUIRE(exp->shared_mem.handle.handle);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = exp, .ptr = src,
+        )));
+        pl_tex imp = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H,
+            .format = rgba8,
+            .import_handle = PL_HANDLE_MTL_TEX,
+            .sampleable = true,
+            .host_readable = true,
+            .shared_mem = exp->shared_mem,
+        ));
+        REQUIRE(imp);
+        REQUIRE(imp->shared_mem.handle.handle == exp->shared_mem.handle.handle);
+        memset(dst, 0, sizeof(dst));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = imp, .ptr = dst,
+        )));
+        REQUIRE_MEMEQ(src, dst, sizeof(src));
+        pl_tex_destroy(gpu, &imp);
+        pl_tex wrapped = pl_metal_wrap_tex(metal, exp->shared_mem.handle.handle);
+        REQUIRE(wrapped);
+        REQUIRE(wrapped->params.renderable);
+        pl_tex_destroy(gpu, &wrapped);
+        pl_tex_destroy(gpu, &exp);
+        printf("metal: MTL_TEX export/import round-trip ok\n");
+    }
+
+    // ---- swapchain lifecycle over a headless CAMetalLayer ----
+    {
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.drawableSize = CGSizeMake(16, 16);
+        pl_swapchain sw = pl_metal_create_swapchain(metal,
+            pl_metal_swapchain_params(.layer = (__bridge void *) layer));
+        REQUIRE(sw);
+
+        struct pl_swapchain_frame frame;
+        if (pl_swapchain_start_frame(sw, &frame)) {
+            REQUIRE(frame.fbo);
+            REQUIRE(frame.fbo->params.w == 16);
+            REQUIRE(frame.fbo->params.h == 16);
+            REQUIRE(frame.fbo->params.renderable);
+            printf("metal: swapchain frame %dx%d fmt=%s\n",
+                   frame.fbo->params.w, frame.fbo->params.h,
+                   frame.fbo->params.format->name);
+            // The drawable's texture is a valid render target: clear it.
+            pl_tex_clear(gpu, frame.fbo, (float[4]){0.1f, 0.2f, 0.3f, 1.0f});
+            REQUIRE(pl_swapchain_submit_frame(sw));
+            pl_swapchain_swap_buffers(sw);
+            printf("metal: swapchain start→clear→submit→swap ok\n");
+        } else {
+            printf("metal: no drawable in headless mode — swapchain plumbing built\n");
+        }
+        pl_swapchain_destroy(&sw);
+    }
+
+    // ---- custom queue parameter ownership ----
+    metal_queue_param_test(log, metal);
+
+    // ---- MetalFX spatial upscaler ----
+    metal_fx_tests(gpu);
+
+    // ---- IOSurface import ----
+    metal_iosurface_tests(gpu);
+
+    // ---- all vertex formats advertised with PL_FMT_CAP_VERTEX ----
+    metal_vertex_format_tests(gpu);
+
+    // ---- all READWRITE formats as read_write storage images ----
+    metal_readwrite_tests(gpu);
+
+    // ---- completion-driven GPU timers ----
+    metal_timer_tests(gpu);
+
+    // ---- upload paths: private storage, buffer source, 3D pitches ----
+    metal_upload_tests(gpu);
+
+    // ---- deferred upload callbacks and resource retention ----
+    metal_callback_tests(gpu);
+    metal_callback_destroy_test(log);
+
+    // ---- full libplacebo GPU test suite against the Metal backend ----
+    printf("metal: --- running libplacebo gpu test suite ---\n");
+    pl_buffer_tests(gpu);
+    printf("metal: pl_buffer_tests passed\n");
+    pl_texture_tests(gpu);
+    printf("metal: pl_texture_tests passed\n");
+    gpu_shader_tests(gpu);
+    printf("metal: gpu_shader_tests passed\n");
+
+    pl_metal_destroy(&metal);
+    pl_log_destroy(&log);
+    return 0;
+}

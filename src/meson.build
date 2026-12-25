@@ -175,6 +175,10 @@ if lcms.found()
   tests += 'icc.c'
 endif
 
+if components.get('metal')
+  tests += 'metal.m'
+endif
+
 # Check to see if libplacebo built this way is sane
 if not (components.get('vulkan') or components.get('opengl') or components.get('d3d11') or components.get('metal'))
   warning('Building without any graphics API. libplacebo built this way still ' +
