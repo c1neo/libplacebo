@@ -552,7 +552,21 @@ endif
 
 build_deps = [ libm, threads ]
 
-if host_machine.system() == 'darwin' and get_option('metal').allowed()
+metal_opt = get_option('metal')
+metal_prereqs = false
+if metal_opt.allowed()
+  if host_machine.system() == 'darwin' and host_machine.cpu_family() == 'aarch64'
+    metal_fw_dep = dependency('appleframeworks', required: false,
+      modules: ['Metal', 'Foundation', 'QuartzCore', 'CoreGraphics',
+                'MetalFX', 'CoreVideo'])
+    metal_prereqs = metal_fw_dep.found()
+  endif
+endif
+metal_build = metal_opt.require(metal_prereqs,
+  error_message: 'the Metal backend requires an Apple Silicon ' +
+                 '(darwin/aarch64) host and a Metal SDK with MetalFX')
+
+if metal_build.allowed()
   add_languages('objc', native: false, required: true)
   # The backend uses manual retain/release, never ARC.
   add_project_arguments('-fno-objc-arc', language: 'objc')
