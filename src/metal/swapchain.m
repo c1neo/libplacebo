@@ -33,18 +33,26 @@
  * explicitly transferred to the handler. The wrapped drawable pl_tex is kept
  * in a pending-frame slot until its completion handler has fired and is only
  * destroyed on the render thread (pl_gpu is not thread-safe), after presentation.
+ *
+ * Opt-in presentation feedback registers a presented-handler block that retains
+ * only the standalone refcounted feedback state (never the swapchain, layer,
+ * drawable, or GPU), so callbacks may safely outlive swapchain destruction.
  */
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CAEDRMetadata.h>
+#import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <libkern/OSByteOrder.h>
+#include <pthread.h>
+#include <Block.h>
 
 // Interne Header VOR <libplacebo/metal.h> (PL_DEPRECATED_IN-Redefine, siehe gpu.h).
 #include "gpu.h"
 #include "../swapchain.h"
+#include "swapchain.h"
 
 #include <libplacebo/metal.h>
 
@@ -52,6 +60,252 @@
 pl_swapchain pl_metal_swapchain_create(pl_gpu gpu, void *layer_ptr);
 
 #define MTL_MAX_PENDING_FRAMES 8
+
+// Refcounted presentation feedback state. Deliberately standalone (no
+// pointers back to the swapchain, GPU, layer, or drawable) so a presented
+// handler can outlive pl_swapchain_destroy() safely. `presented_time` is a
+// CFTimeInterval in seconds on the CACurrentMediaTime() host clock, matching
+// MTLDrawable.presentedTime.
+struct mtl_present_feedback {
+    _Atomic int refs;
+    pthread_mutex_t lock;
+    uint64_t swaps;          // submitted swaps, 1-based ids
+    uint64_t presented_swap; // newest swap observed presented (0 = none)
+    double presented_time;   // presentation timestamp of `presented_swap`
+};
+
+struct mtl_present_feedback *mtl_present_feedback_create(void)
+{
+    struct mtl_present_feedback *fb = calloc(1, sizeof(*fb));
+    if (!fb)
+        return NULL;
+
+    atomic_init(&fb->refs, 1);
+    if (pthread_mutex_init(&fb->lock, NULL) != 0) {
+        free(fb);
+        return NULL;
+    }
+    return fb;
+}
+
+void mtl_present_feedback_retain(struct mtl_present_feedback *fb)
+{
+    if (!fb)
+        return;
+    atomic_fetch_add_explicit(&fb->refs, 1, memory_order_relaxed);
+}
+
+void mtl_present_feedback_release(struct mtl_present_feedback *fb)
+{
+    if (!fb)
+        return;
+    if (atomic_fetch_sub_explicit(&fb->refs, 1, memory_order_acq_rel) == 1) {
+        pthread_mutex_destroy(&fb->lock);
+        free(fb);
+    }
+}
+
+int mtl_present_feedback_refcount(struct mtl_present_feedback *fb)
+{
+    return fb ? atomic_load_explicit(&fb->refs, memory_order_relaxed) : 0;
+}
+
+uint64_t mtl_present_feedback_record_swap(struct mtl_present_feedback *fb)
+{
+    if (!fb)
+        return 0;
+
+    pthread_mutex_lock(&fb->lock);
+    uint64_t swap_id = ++fb->swaps;
+    pthread_mutex_unlock(&fb->lock);
+    return swap_id;
+}
+
+void mtl_present_feedback_publish(struct mtl_present_feedback *fb,
+                                  uint64_t swap_id, double presented_time)
+{
+    // Ignore skipped/never-presented drawables and malformed ids.
+    if (!fb || swap_id == 0 || !(presented_time > 0.0))
+        return;
+
+    pthread_mutex_lock(&fb->lock);
+    // Never move feedback backwards if callbacks arrive out of order.
+    if (swap_id > fb->presented_swap) {
+        fb->presented_swap = swap_id;
+        fb->presented_time = presented_time;
+    }
+    pthread_mutex_unlock(&fb->lock);
+}
+
+static int64_t present_age_ns(double now, double presented_time)
+{
+    double age_s = now - presented_time;
+    if (!(age_s > 0.0))
+        return 0;
+
+    double age_ns = age_s * 1e9;
+    if (!(age_ns < (double) INT64_MAX))
+        return INT64_MAX;
+    return (int64_t) age_ns;
+}
+
+bool mtl_present_feedback_query_at(struct mtl_present_feedback *fb,
+                                   struct pl_swapchain_present_info *out,
+                                   double now)
+{
+    if (!out)
+        return false;
+    *out = (struct pl_swapchain_present_info) {0};
+    if (!fb)
+        return false;
+
+    pthread_mutex_lock(&fb->lock);
+    uint64_t swaps = fb->swaps;
+    uint64_t presented = fb->presented_swap;
+    double presented_time = fb->presented_time;
+    pthread_mutex_unlock(&fb->lock);
+
+    if (!presented)
+        return false;
+
+    *out = (struct pl_swapchain_present_info) {
+        .swaps = swaps,
+        .presented_swap = presented,
+        .presented_age_ns = present_age_ns(now, presented_time),
+    };
+    return true;
+}
+
+// Objective-C owner for the feedback reference held by a presented-handler
+// block. The handler consumes the reference when it runs; if the block is
+// destroyed without ever running (e.g. a discarded/never-presented drawable),
+// -dealloc consumes it instead. Exactly one of the two paths releases it.
+@interface PLMetalPresentFeedbackBox : NSObject {
+    struct mtl_present_feedback *fb; // owned reference, or NULL once consumed
+    uint64_t swap_seq;
+    _Atomic bool consumed;
+}
+- (instancetype)initWithFeedback:(struct mtl_present_feedback *)feedback
+                            swap:(uint64_t)swap_id;
+- (void)presentedAtTime:(CFTimeInterval)presented_time;
+@end
+
+@implementation PLMetalPresentFeedbackBox
+
+- (instancetype)initWithFeedback:(struct mtl_present_feedback *)feedback
+                            swap:(uint64_t)swap_id
+{
+    self = [super init];
+    if (self) {
+        fb = feedback;
+        swap_seq = swap_id;
+        atomic_init(&consumed, false);
+    }
+    return self;
+}
+
+- (void)presentedAtTime:(CFTimeInterval)presented_time
+{
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&consumed, &expected, true))
+        return;
+
+    struct mtl_present_feedback *owned = fb;
+    fb = NULL;
+    if (presented_time > 0.0)
+        mtl_present_feedback_publish(owned, swap_seq, presented_time);
+    mtl_present_feedback_release(owned);
+}
+
+- (void)dealloc
+{
+    bool expected = false;
+    if (atomic_compare_exchange_strong(&consumed, &expected, true)) {
+        struct mtl_present_feedback *owned = fb;
+        fb = NULL;
+        mtl_present_feedback_release(owned);
+    }
+    [super dealloc];
+}
+
+@end
+
+// Create a copied presented-handler block that owns one feedback reference via
+// PLMetalPresentFeedbackBox. The caller owns the returned block (+1) and must
+// pass it to addPresentedHandler: (which copies/retains it) and then
+// Block_release() its own reference.
+static MTLDrawablePresentedHandler create_presented_handler(
+    struct mtl_present_feedback *fb, uint64_t swap_seq)
+{
+    if (!fb)
+        return NULL;
+
+    mtl_present_feedback_retain(fb);
+    PLMetalPresentFeedbackBox *box =
+        [[PLMetalPresentFeedbackBox alloc] initWithFeedback:fb swap:swap_seq];
+    if (!box) {
+        mtl_present_feedback_release(fb);
+        return NULL;
+    }
+
+    MTLDrawablePresentedHandler handler = Block_copy(^(id<MTLDrawable> drawable) {
+        CFTimeInterval presented_time =
+            drawable ? drawable.presentedTime : 0.0;
+        [box presentedAtTime:presented_time];
+    });
+    [box release]; // the copied block owns the box reference now
+    return handler;
+}
+
+void mtl_present_feedback_test_discard_handler(struct mtl_present_feedback *fb,
+                                               uint64_t swap_id)
+{
+    MTLDrawablePresentedHandler handler = create_presented_handler(fb, swap_id);
+    if (handler)
+        Block_release(handler);
+}
+
+// Minimal test stand-in for a presented drawable; only `presentedTime` is read
+// by the presented handler.
+@interface PLMetalTestPresentedDrawable : NSObject {
+    CFTimeInterval test_presented_time;
+}
+- (instancetype)initWithPresentedTime:(CFTimeInterval)time;
+@end
+
+@implementation PLMetalTestPresentedDrawable
+
+- (instancetype)initWithPresentedTime:(CFTimeInterval)time
+{
+    self = [super init];
+    if (self)
+        test_presented_time = time;
+    return self;
+}
+
+- (CFTimeInterval)presentedTime
+{
+    return test_presented_time;
+}
+
+@end
+
+void mtl_present_feedback_test_run_handler(struct mtl_present_feedback *fb,
+                                           uint64_t swap_id,
+                                           double presented_time)
+{
+    MTLDrawablePresentedHandler handler =
+        create_presented_handler(fb, swap_id);
+    if (!handler)
+        return;
+
+    PLMetalTestPresentedDrawable *drawable =
+        [[PLMetalTestPresentedDrawable alloc]
+            initWithPresentedTime:(CFTimeInterval) presented_time];
+    handler((id<MTLDrawable>) drawable);
+    [drawable release];
+    Block_release(handler);
+}
 
 struct mtl_sw_pending {
     pl_tex fbo;         // wrapped drawable texture, destroyed on render thread
@@ -71,6 +325,7 @@ struct pl_sw_metal {
     int frames_in_flight;   // presented but not yet completed; guarded by cond
     bool submitted;         // submit_frame() called for the current frame
     struct mtl_sw_pending pending[MTL_MAX_PENDING_FRAMES];
+    struct mtl_present_feedback *feedback; // owned ref, or NULL if disabled
 
     // pl_metal_swapchain_params copy
     int alpha_bits;
@@ -546,16 +801,42 @@ static void mtl_sw_destroy(pl_swapchain sw)
         p->pending[i].completed = false;
     }
 
+    // Drop our feedback reference. Any still-pending presented handler holds
+    // its own reference and only touches the standalone feedback state.
+    mtl_present_feedback_release(p->feedback);
+    p->feedback = NULL;
+
     [cond release];
     if (p->layer)
         [(__bridge CAMetalLayer *) p->layer release];
     pl_free((void *) sw);
 }
 
+struct mtl_present_feedback *pl_metal_swapchain_test_feedback(pl_swapchain sw)
+{
+    if (!sw)
+        return NULL;
+    struct pl_sw_metal *p = PL_PRIV(sw);
+    return p->feedback;
+}
+
 static int mtl_sw_latency(pl_swapchain sw)
 {
     struct pl_sw_metal *p = PL_PRIV(sw);
     return p->swapchain_depth;
+}
+
+static bool mtl_sw_get_present_info(pl_swapchain sw,
+                                    struct pl_swapchain_present_info *out)
+{
+    struct pl_sw_metal *p = PL_PRIV(sw);
+    if (!p->feedback)
+        return false;
+
+    // MTLDrawable.presentedTime uses the same host time base as
+    // CACurrentMediaTime().
+    return mtl_present_feedback_query_at(p->feedback, out,
+                                         CACurrentMediaTime());
 }
 
 static bool mtl_sw_resize(pl_swapchain sw, int *width, int *height)
@@ -825,6 +1106,26 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
             p->frames_in_flight++;
             [cond unlock];
 
+            // Attach presentation feedback before presenting the drawable.
+            // The handler owns its own reference to the standalone feedback
+            // state (via the boxed token) and never touches the swapchain; it
+            // runs asynchronously on another thread and may execute after
+            // swapchain destruction. If the drawable is discarded and the
+            // handler block is released without running, the box's -dealloc
+            // releases that reference instead.
+            if (p->feedback) {
+                struct mtl_present_feedback *fb = p->feedback;
+                uint64_t swap_seq = mtl_present_feedback_record_swap(fb);
+                MTLDrawablePresentedHandler handler =
+                    create_presented_handler(fb, swap_seq);
+                if (handler) {
+                    id<CAMetalDrawable> drawable =
+                        (__bridge id<CAMetalDrawable>) drawable_ptr;
+                    [drawable addPresentedHandler:handler];
+                    Block_release(handler);
+                }
+            }
+
             [cb presentDrawable:(__bridge id<CAMetalDrawable>) drawable_ptr];
             [cb commit];
             presented = true;
@@ -857,9 +1158,10 @@ static const struct pl_sw_fns pl_fns_metal_sw = {
     .latency         = mtl_sw_latency,
     .resize          = mtl_sw_resize,
     .colorspace_hint = mtl_sw_colorspace_hint,
-    .start_frame     = mtl_sw_start_frame,
-    .submit_frame    = mtl_sw_submit_frame,
-    .swap_buffers    = mtl_sw_swap_buffers,
+    .start_frame      = mtl_sw_start_frame,
+    .submit_frame     = mtl_sw_submit_frame,
+    .swap_buffers     = mtl_sw_swap_buffers,
+    .get_present_info = mtl_sw_get_present_info,
 };
 
 // ------------------------------------------------------------- construction
@@ -896,9 +1198,20 @@ static pl_swapchain create_swapchain(pl_gpu gpu,
     struct pl_sw_metal *p = PL_PRIV(sw);
     p->impl = pl_fns_metal_sw;
 
+    if (params && params->present_feedback) {
+        p->feedback = mtl_present_feedback_create();
+        if (!p->feedback) {
+            PL_ERR(gpu, "pl_metal_create_swapchain: failed creating "
+                    "presentation feedback state");
+            pl_free((void *) sw);
+            return NULL;
+        }
+    }
+
     NSCondition *cond = [[NSCondition alloc] init];
     if (!cond) {
         PL_ERR(gpu, "pl_metal_create_swapchain: failed creating condition");
+        mtl_present_feedback_release(p->feedback);
         pl_free((void *) sw);
         return NULL;
     }

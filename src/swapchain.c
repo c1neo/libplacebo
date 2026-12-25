@@ -92,3 +92,22 @@ void pl_swapchain_swap_buffers(pl_swapchain sw)
     const struct pl_sw_fns *impl = PL_PRIV(sw);
     impl->swap_buffers(sw);
 }
+
+bool pl_swapchain_get_present_info(pl_swapchain sw,
+                                   struct pl_swapchain_present_info *out)
+{
+    if (out)
+        *out = (struct pl_swapchain_present_info) {0};
+    if (!sw || !out)
+        return false;
+
+    const struct pl_sw_fns *impl = PL_PRIV(sw);
+    if (!impl->get_present_info)
+        return false;
+
+    if (!impl->get_present_info(sw, out)) {
+        *out = (struct pl_swapchain_present_info) {0};
+        return false;
+    }
+    return true;
+}

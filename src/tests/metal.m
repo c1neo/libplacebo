@@ -6,6 +6,7 @@
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 
@@ -13,6 +14,7 @@
 
 #include "gpu_tests.h"
 #include "metal/gpu.h"
+#include "metal/swapchain.h"
 #include "shaders.h"
 #include <libplacebo/dispatch.h>
 #include <libplacebo/metal.h>
@@ -792,6 +794,189 @@ static void metal_callback_destroy_test(pl_log log)
     printf("metal: destroy-with-in-flight callback ok\n");
 }
 
+static void metal_present_feedback_seam_tests(void)
+{
+    struct mtl_present_feedback *fb = mtl_present_feedback_create();
+    REQUIRE(fb);
+    REQUIRE(mtl_present_feedback_refcount(fb) == 1);
+
+    struct pl_swapchain_present_info info = {
+        .swaps = 123, .presented_swap = 456, .presented_age_ns = 789,
+    };
+    REQUIRE(!mtl_present_feedback_query_at(fb, &info, 10.0));
+    REQUIRE(info.swaps == 0 && info.presented_swap == 0 &&
+            info.presented_age_ns == 0);
+
+    uint64_t s1 = mtl_present_feedback_record_swap(fb);
+    uint64_t s2 = mtl_present_feedback_record_swap(fb);
+    uint64_t s3 = mtl_present_feedback_record_swap(fb);
+    REQUIRE(s1 == 1 && s2 == 2 && s3 == 3);
+
+    // Zero/non-positive presentedTime (skipped/never presented) is ignored.
+    mtl_present_feedback_publish(fb, s1, 0.0);
+    mtl_present_feedback_publish(fb, s1, -0.5);
+    REQUIRE(!mtl_present_feedback_query_at(fb, &info, 10.0));
+
+    // First valid presentation; age uses an explicit deterministic clock.
+    mtl_present_feedback_publish(fb, s1, 2.0);
+    REQUIRE(mtl_present_feedback_query_at(fb, &info, 3.5));
+    REQUIRE(info.swaps == 3);
+    REQUIRE(info.presented_swap == 1);
+    REQUIRE(info.presented_age_ns == 1500000000LL);
+
+    // Newest presentation advances; out-of-order older callbacks are ignored.
+    mtl_present_feedback_publish(fb, s3, 4.25);
+    REQUIRE(mtl_present_feedback_query_at(fb, &info, 5.0));
+    REQUIRE(info.presented_swap == 3);
+    REQUIRE(info.presented_age_ns == 750000000LL);
+
+    mtl_present_feedback_publish(fb, s2, 4.75);
+    REQUIRE(mtl_present_feedback_query_at(fb, &info, 5.0));
+    REQUIRE(info.presented_swap == 3);
+    REQUIRE(info.presented_age_ns == 750000000LL);
+
+    // A zero timestamp for a newer swap must not advance feedback.
+    uint64_t s4 = mtl_present_feedback_record_swap(fb);
+    REQUIRE(s4 == 4);
+    mtl_present_feedback_publish(fb, s4, 0.0);
+    REQUIRE(mtl_present_feedback_query_at(fb, &info, 5.0));
+    REQUIRE(info.swaps == 4);
+    REQUIRE(info.presented_swap == 3);
+    REQUIRE(info.presented_age_ns == 750000000LL);
+
+    // Querying before presented_time clamps age to >= 0.
+    REQUIRE(mtl_present_feedback_query_at(fb, &info, 4.0));
+    REQUIRE(info.presented_age_ns == 0);
+
+    // Handler block lifetime: a handler discarded without ever running must
+    // release the feedback reference it retained (no persistent leak).
+    struct mtl_present_feedback *fb_discard = mtl_present_feedback_create();
+    REQUIRE(fb_discard);
+    REQUIRE(mtl_present_feedback_refcount(fb_discard) == 1);
+    uint64_t discard_seq = mtl_present_feedback_record_swap(fb_discard);
+    REQUIRE(discard_seq == 1);
+    mtl_present_feedback_test_discard_handler(fb_discard, discard_seq);
+    REQUIRE(mtl_present_feedback_refcount(fb_discard) == 1);
+    REQUIRE(!mtl_present_feedback_query_at(fb_discard, &info, 1.0));
+
+    // A handler running once publishes and releases its reference once.
+    uint64_t run_seq = mtl_present_feedback_record_swap(fb_discard);
+    REQUIRE(run_seq == 2);
+    mtl_present_feedback_test_run_handler(fb_discard, run_seq, 12.5);
+    REQUIRE(mtl_present_feedback_refcount(fb_discard) == 1);
+    REQUIRE(mtl_present_feedback_query_at(fb_discard, &info, 13.0));
+    REQUIRE(info.swaps == 2);
+    REQUIRE(info.presented_swap == 2);
+    REQUIRE(info.presented_age_ns == 500000000LL);
+    mtl_present_feedback_release(fb_discard);
+
+    // Lifetime: owner (swapchain) releases while a handler retains state.
+    mtl_present_feedback_retain(fb);
+    REQUIRE(mtl_present_feedback_refcount(fb) == 2);
+    mtl_present_feedback_release(fb); // simulate swapchain destroy
+    REQUIRE(mtl_present_feedback_refcount(fb) == 1);
+
+    // Pending handler still runs safely after the owner is gone.
+    mtl_present_feedback_publish(fb, s4, 10.0);
+    REQUIRE(mtl_present_feedback_query_at(fb, &info, 10.25));
+    REQUIRE(info.presented_swap == 4);
+    REQUIRE(info.presented_age_ns == 250000000LL);
+
+    // Final handler release frees the state.
+    mtl_present_feedback_release(fb);
+    printf("metal: presentation feedback seam ok\n");
+}
+
+static void metal_present_feedback_swapchain_tests(pl_metal metal)
+{
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.drawableSize = CGSizeMake(16, 16);
+
+    const struct pl_metal_swapchain_params *defaults =
+        pl_metal_swapchain_params(.layer = (__bridge void *) layer);
+    REQUIRE(defaults->present_feedback == false);
+
+    // Default/disabled: graceful false with zeroed output.
+    pl_swapchain sw = pl_metal_create_swapchain(metal, defaults);
+    REQUIRE(sw);
+    struct pl_swapchain_present_info info = {
+        .swaps = 99, .presented_swap = 99, .presented_age_ns = 99,
+    };
+    REQUIRE(!pl_swapchain_get_present_info(sw, &info));
+    REQUIRE(info.swaps == 0 && info.presented_swap == 0 &&
+            info.presented_age_ns == 0);
+    REQUIRE(!pl_swapchain_get_present_info(sw, NULL));
+    REQUIRE(pl_metal_swapchain_test_feedback(sw) == NULL);
+    pl_swapchain_destroy(&sw);
+
+    // Opt-in enabled headlessly (may never vend a drawable).
+    sw = pl_metal_create_swapchain(metal, pl_metal_swapchain_params(
+        .layer = (__bridge void *) layer,
+        .present_feedback = true));
+    REQUIRE(sw);
+    struct mtl_present_feedback *fb = pl_metal_swapchain_test_feedback(sw);
+    REQUIRE(fb);
+    REQUIRE(mtl_present_feedback_refcount(fb) == 1);
+
+    info = (struct pl_swapchain_present_info) {
+        .swaps = 99, .presented_swap = 99, .presented_age_ns = 99,
+    };
+    REQUIRE(!pl_swapchain_get_present_info(sw, &info));
+    REQUIRE(info.swaps == 0 && info.presented_swap == 0 &&
+            info.presented_age_ns == 0);
+
+    // Synthetic presentation drives the real public query path.
+    uint64_t seq1 = mtl_present_feedback_record_swap(fb);
+    REQUIRE(seq1 == 1);
+    REQUIRE(!pl_swapchain_get_present_info(sw, &info));
+    mtl_present_feedback_publish(fb, seq1, CACurrentMediaTime());
+    REQUIRE(pl_swapchain_get_present_info(sw, &info));
+    REQUIRE(info.swaps == 1);
+    REQUIRE(info.presented_swap == 1);
+    REQUIRE(info.presented_age_ns >= 0);
+
+    // A newer swap with presentedTime == 0 is ignored by the public query.
+    uint64_t seq2 = mtl_present_feedback_record_swap(fb);
+    REQUIRE(seq2 == 2);
+    mtl_present_feedback_publish(fb, seq2, 0.0);
+    REQUIRE(pl_swapchain_get_present_info(sw, &info));
+    REQUIRE(info.swaps == 2);
+    REQUIRE(info.presented_swap == 1);
+
+    // Simulate a presented handler still pending across swapchain destroy.
+    mtl_present_feedback_retain(fb);
+    pl_swapchain_destroy(&sw);
+    REQUIRE(mtl_present_feedback_refcount(fb) == 1);
+
+    // Handler later publishes only into standalone feedback state.
+    mtl_present_feedback_publish(fb, seq2, 50.0);
+    REQUIRE(mtl_present_feedback_query_at(fb, &info, 50.5));
+    REQUIRE(info.swaps == 2);
+    REQUIRE(info.presented_swap == 2);
+    REQUIRE(info.presented_age_ns == 500000000LL);
+    mtl_present_feedback_release(fb);
+
+    // Exercise the real frame path if a headless drawable is available; any
+    // pending presented handler must survive destroy safely.
+    sw = pl_metal_create_swapchain(metal, pl_metal_swapchain_params(
+        .layer = (__bridge void *) layer,
+        .present_feedback = true));
+    REQUIRE(sw);
+    struct pl_swapchain_frame frame;
+    if (pl_swapchain_start_frame(sw, &frame)) {
+        REQUIRE(frame.fbo);
+        REQUIRE(pl_swapchain_submit_frame(sw));
+        pl_swapchain_swap_buffers(sw);
+        if (pl_swapchain_get_present_info(sw, &info)) {
+            REQUIRE(info.presented_swap >= 1);
+            REQUIRE(info.swaps >= info.presented_swap);
+            REQUIRE(info.presented_age_ns >= 0);
+        }
+    }
+    pl_swapchain_destroy(&sw);
+    printf("metal: swapchain present feedback lifecycle ok\n");
+}
+
 int main()
 {
     pl_log log = pl_test_logger();
@@ -1037,6 +1222,10 @@ int main()
         }
         pl_swapchain_destroy(&sw);
     }
+
+    // ---- presentation feedback (seam + swapchain lifecycle) ----
+    metal_present_feedback_seam_tests();
+    metal_present_feedback_swapchain_tests(metal);
 
     // ---- custom queue parameter ownership ----
     metal_queue_param_test(log, metal);

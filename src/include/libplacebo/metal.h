@@ -57,6 +57,11 @@ struct pl_metal_swapchain_params {
     int color_bits;
     // Avoid 10-bit SDR formats when possible.
     bool disable_10bit_sdr;
+    // Opt-in asynchronous presentation feedback (MTLDrawable presented
+    // handler). When true, pl_swapchain_get_present_info() reports the latest
+    // observed presentation timestamp; zero (the default) preserves the legacy
+    // behavior and reports no presentation feedback.
+    bool present_feedback;
 };
 
 #define pl_metal_swapchain_params(...) \

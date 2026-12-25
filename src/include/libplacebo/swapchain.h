@@ -166,6 +166,40 @@ PL_API bool pl_swapchain_submit_frame(pl_swapchain sw);
 // `start_frame` blocked for should also be included).
 PL_API void pl_swapchain_swap_buffers(pl_swapchain sw);
 
+// Optional asynchronous presentation feedback. This reports what the display
+// compositor has actually observed presenting, not merely what was submitted,
+// and is therefore useful for display timing / frame pacing decisions.
+//
+// Swap ids are 1-based, strictly increasing in submission order. `swaps` counts
+// successfully submitted swaps so far (including swaps whose presentation has
+// not been observed yet). `presented_swap` is the most recent swap id observed
+// as presented on the display, or 0 if none. `presented_age_ns` is the age of
+// that presentation at the time of the query in nanoseconds (always >= 0),
+// measured against a monotonic host clock. On Metal this is CACurrentMediaTime(),
+// the same host clock as MTLDrawable.presentedTime.
+struct pl_swapchain_present_info {
+    uint64_t swaps;
+    uint64_t presented_swap;
+    int64_t presented_age_ns;
+};
+
+// Query the latest presentation feedback for this swapchain. This is
+// non-blocking and safe to call from any thread; it never waits for a
+// presentation callback or for the display.
+//
+// Returns true and fills `*out` if the swapchain supports presentation feedback
+// (and it was enabled for this swapchain), and at least one submitted swap has
+// been observed as actually presented. Returns false otherwise, in which case
+// `*out` is zero-initialized (also when `out` is NULL). Presentation callbacks
+// are asynchronous: feedback may initially be unavailable and can lag behind
+// `pl_swapchain_swap_buffers()`. Frames that are skipped or never presented
+// (for example with a reported presentation timestamp of zero) are ignored
+// and never advance `presented_swap`. Backends keep any presentation handler
+// state alive independently of the swapchain, so destroying the swapchain while
+// callbacks are still pending is safe and non-blocking.
+PL_API bool pl_swapchain_get_present_info(pl_swapchain sw,
+                                          struct pl_swapchain_present_info *out);
+
 PL_API_END
 
 #endif // LIBPLACEBO_SWAPCHAIN_H_

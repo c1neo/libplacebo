@@ -35,5 +35,6 @@ struct pl_sw_fns {
     SW_PFN(start_frame);
     SW_PFN(submit_frame);
     SW_PFN(swap_buffers);
+    SW_PFN(get_present_info); // optional
 };
 #undef SW_PFN

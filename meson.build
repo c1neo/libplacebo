@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '421': 'add pl_swapchain_present_info, pl_swapchain_get_present_info and pl_metal_swapchain_params.present_feedback',
       '420': 'add pl_frame_interp_params.bicubic',
       '419': 'add pl_frame_interp_fast_params',
       '418': 'replace PL_FRAME_INTERP_QUALITY/OCCLUSION by pl_frame_interp_params.visualize',
