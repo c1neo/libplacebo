@@ -245,7 +245,9 @@ bool sh_try_compute(pl_shader sh, int bw, int bh, bool flex, size_t mem)
         } else {
             // Pick better group sizes
             bw = PL_MIN(bw, glsl.max_group_size[0]);
-            bh = glsl.max_group_threads / bw;
+            bw = PL_MIN(bw, glsl.max_group_threads);
+            bh = PL_MIN(bh, glsl.max_group_size[1]);
+            bh = PL_MIN(bh, glsl.max_group_threads / bw);
         }
     }
 

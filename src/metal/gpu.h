@@ -168,6 +168,7 @@ struct pl_pass_metal {
     void *compute_pso;      // id<MTLComputePipelineState>
     int push_constant_slot; // MSL [[buffer(N)]] for push consts, -1 if none
     int compute_threads[3]; // threadgroup size from GLSL local_size
+    NSUInteger max_threads_per_threadgroup; // cached pso.maxTotalThreadsPerThreadgroup
 };
 
 // Internal creation entry point. `mtl_device`/`mtl_queue` are opaque ObjC

@@ -503,6 +503,27 @@ static void mtl_log_compile(pl_gpu gpu, const char *stage,
              st->cross_ms, st->mtllib_ms, pso_ms);
 }
 
+// Validate a compiled compute pipeline's static local_size against the limit
+// reported by that specific MTLComputePipelineState. The limit is cached in
+// pl_pass_metal so dispatch does not need to query Metal again.
+static bool mtl_validate_compute_threadgroup(pl_gpu gpu,
+                                             const struct pl_pass_metal *pm)
+{
+    NSUInteger req_threads = (NSUInteger) pm->compute_threads[0] *
+                             (NSUInteger) pm->compute_threads[1] *
+                             (NSUInteger) pm->compute_threads[2];
+    NSUInteger max_threads = pm->max_threads_per_threadgroup;
+    if (max_threads && req_threads > max_threads) {
+        PL_ERR(gpu, "Metal: compute shader threadgroup size %dx%dx%d "
+               "(%lu threads) exceeds pipeline limit %lu",
+               pm->compute_threads[0], pm->compute_threads[1],
+               pm->compute_threads[2], (unsigned long) req_threads,
+               (unsigned long) max_threads);
+        return false;
+    }
+    return true;
+}
+
 // ------------------------------------------------------------ pass lifecycle
 
 void mtl_pass_destroy(pl_gpu gpu, pl_pass pass)
@@ -628,18 +649,9 @@ pl_pass mtl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
             pm->compute_pso = (__bridge void *) pso; // +1 from new
             for (int i = 0; i < 3; i++)
                 pm->compute_threads[i] = comp.tg[i] ? (int) comp.tg[i] : 1;
-            NSUInteger req_threads = (NSUInteger) pm->compute_threads[0] *
-                                      (NSUInteger) pm->compute_threads[1] *
-                                      (NSUInteger) pm->compute_threads[2];
-            NSUInteger max_threads = pso.maxTotalThreadsPerThreadgroup;
-            if (max_threads && req_threads > max_threads) {
-                PL_ERR(gpu, "Metal: compute shader threadgroup size %dx%dx%d "
-                       "(%lu threads) exceeds pipeline limit %lu",
-                       pm->compute_threads[0], pm->compute_threads[1],
-                       pm->compute_threads[2], (unsigned long) req_threads,
-                       (unsigned long) max_threads);
+            pm->max_threads_per_threadgroup = pso.maxTotalThreadsPerThreadgroup;
+            if (!mtl_validate_compute_threadgroup(gpu, pm))
                 goto error;
-            }
             mtl_log_compile(gpu, "compute", &comp, pso_ms);
         } else {
             PL_ERR(gpu, "Metal: invalid pass type %d", params->type);
@@ -975,6 +987,11 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
             return;
         }
 
+        if (!mtl_validate_compute_threadgroup(gpu, pm)) {
+            mtl_mark_failed(p);
+            return;
+        }
+
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (!enc) {
             pass_run_failed(gpu, "compute encoder creation");
@@ -1001,17 +1018,6 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
                   atIndex:pm->push_constant_slot];
         }
 
-        NSUInteger req_threads = (NSUInteger) pm->compute_threads[0] *
-                                 (NSUInteger) pm->compute_threads[1] *
-                                 (NSUInteger) pm->compute_threads[2];
-        NSUInteger max_threads =
-            [(__bridge id<MTLComputePipelineState>) pm->compute_pso
-                maxTotalThreadsPerThreadgroup];
-        if (max_threads && req_threads > max_threads) {
-            [enc endEncoding];
-            pass_run_failed(gpu, "compute threadgroup size exceeds Metal limit");
-            return;
-        }
         MTLSize tg = MTLSizeMake((NSUInteger) pm->compute_threads[0],
                                  (NSUInteger) pm->compute_threads[1],
                                  (NSUInteger) pm->compute_threads[2]);

@@ -824,17 +824,28 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
         gpu->glsl.version = 450;
         gpu->glsl.vulkan = true;
         gpu->glsl.compute = true;
-        // Metal does not guarantee that a compute shader can run with the
-        // device's maximum threadgroup size: each MTLComputePipelineState
-        // exposes its own maxTotalThreadsPerThreadgroup, which can be lower
-        // for register-heavy kernels (e.g. ewa_lanczos4sharpest reports 832
-        // on Apple M1). Advertise a workgroup size that fits typical
-        // per-pipeline limits, and validate every compiled compute pipeline
-        // against maxTotalThreadsPerThreadgroup at pass creation time.
+        // Per-dimension compile limits follow the Metal device, while the
+        // total-workgroup cap stays at 512 because the shader generator bakes
+        // local_size (and its derived loop strides/dispatch grid) before any
+        // pipeline exists. Register-heavy kernels can have a lower per-pipeline
+        // limit (e.g. ewa_lanczos4sharpest reports 832 on Apple M1), so the
+        // generator must not request more than that conservative cap. Explicit
+        // pl_pass shaders may use larger groups up to their pipeline's own
+        // cached maxTotalThreadsPerThreadgroup, which is validated below.
+        MTLSize dev_max_tg = dev.maxThreadsPerThreadgroup;
+        uint32_t max_threads_x = dev_max_tg.width
+            ? (uint32_t) PL_MIN(dev_max_tg.width, (NSUInteger) UINT32_MAX)
+            : 512;
+        uint32_t max_threads_y = dev_max_tg.height
+            ? (uint32_t) PL_MIN(dev_max_tg.height, (NSUInteger) UINT32_MAX)
+            : 512;
+        uint32_t max_threads_z = dev_max_tg.depth
+            ? (uint32_t) PL_MIN(dev_max_tg.depth, (NSUInteger) UINT32_MAX)
+            : 64;
         gpu->glsl.max_group_threads = 512;
-        gpu->glsl.max_group_size[0] = 512;
-        gpu->glsl.max_group_size[1] = 512;
-        gpu->glsl.max_group_size[2] = 64;
+        gpu->glsl.max_group_size[0] = max_threads_x;
+        gpu->glsl.max_group_size[1] = max_threads_y;
+        gpu->glsl.max_group_size[2] = max_threads_z;
         NSUInteger tg_mem = dev.maxThreadgroupMemoryLength;
         gpu->glsl.max_shmem_size = tg_mem ? (size_t) tg_mem : (32u << 10);
 

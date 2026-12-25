@@ -53,6 +53,230 @@ static void metal_queue_param_test(pl_log log, pl_metal metal)
     printf("metal: custom device/queue params ok\n");
 }
 
+static pl_pass metal_compute_fill_pass(pl_gpu gpu, int lx, int ly, int lz)
+{
+    char glsl[1024];
+    snprintf(glsl, sizeof(glsl),
+             "#version 450\n"
+             "layout(local_size_x = %d, local_size_y = %d, "
+             "local_size_z = %d) in;\n"
+             "layout(std430, binding = 0) writeonly buffer Out {\n"
+             "    uvec4 data[];\n"
+             "};\n"
+             "void main() {\n"
+             "    uint gx = gl_GlobalInvocationID.x;\n"
+             "    uint gy = gl_GlobalInvocationID.y;\n"
+             "    uint gw = uint(gl_NumWorkGroups.x) * gl_WorkGroupSize.x;\n"
+             "    uint idx = gy * gw + gx;\n"
+             "    data[idx] = uvec4(gx, gy, gl_LocalInvocationID.x,\n"
+             "                      gl_LocalInvocationID.y);\n"
+             "}\n",
+             lx, ly, lz);
+    struct pl_desc desc = {
+        .name = "data",
+        .type = PL_DESC_BUF_STORAGE,
+        .binding = 0,
+        .access = PL_DESC_ACCESS_WRITEONLY,
+    };
+    return pl_pass_create(gpu, pl_pass_params(
+        .type = PL_PASS_COMPUTE,
+        .glsl_shader = glsl,
+        .descriptors = &desc,
+        .num_descriptors = 1,
+    ));
+}
+
+static void metal_compute_fill_verify(pl_gpu gpu, int lx, int ly, int groups_x,
+                                      int groups_y)
+{
+    pl_pass pass = metal_compute_fill_pass(gpu, lx, ly, 1);
+    REQUIRE(pass);
+    struct pl_pass_metal *pm = PL_PRIV(pass);
+    id<MTLComputePipelineState> pso =
+        (__bridge id<MTLComputePipelineState>) pm->compute_pso;
+    REQUIRE(pm->max_threads_per_threadgroup == pso.maxTotalThreadsPerThreadgroup);
+    REQUIRE(pm->max_threads_per_threadgroup >=
+            (NSUInteger) lx * (NSUInteger) ly);
+
+    size_t count = (size_t) lx * ly * groups_x * groups_y;
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = count * sizeof(uint32_t) * 4,
+        .storable = true,
+        .host_readable = true,
+    ));
+    REQUIRE(buf);
+
+    struct pl_desc_binding binding = { .object = buf };
+    pl_pass_run(gpu, pl_pass_run_params(
+        .pass = pass,
+        .desc_bindings = &binding,
+        .compute_groups = { groups_x, groups_y, 1 },
+    ));
+
+    uint32_t *out = calloc(count, sizeof(uint32_t) * 4);
+    REQUIRE(out);
+    REQUIRE(pl_buf_read(gpu, buf, 0, out, count * sizeof(uint32_t) * 4));
+    int gw = lx * groups_x;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t gx = (uint32_t) (i % gw);
+        uint32_t gy = (uint32_t) (i / gw);
+        uint32_t lx_out = (uint32_t) (gx % lx);
+        uint32_t ly_out = (uint32_t) (gy % ly);
+        REQUIRE(out[i * 4 + 0] == gx);
+        REQUIRE(out[i * 4 + 1] == gy);
+        REQUIRE(out[i * 4 + 2] == lx_out);
+        REQUIRE(out[i * 4 + 3] == ly_out);
+    }
+    free(out);
+    pl_buf_destroy(gpu, &buf);
+    pl_pass_destroy(gpu, &pass);
+}
+
+static pl_pass metal_heavy_compute_pass(pl_gpu gpu, int local_size)
+{
+    char glsl[8192];
+    int len = snprintf(glsl, sizeof(glsl),
+        "#version 450\n"
+        "layout(local_size_x = %d, local_size_y = 1, local_size_z = 1) in;\n"
+        "layout(std430, binding = 0) readonly buffer In {\n"
+        "    vec4 inp[];\n"
+        "};\n"
+        "layout(std430, binding = 1) writeonly buffer Out {\n"
+        "    vec4 outp[];\n"
+        "};\n"
+        "void main() {\n"
+        "    uint idx = gl_GlobalInvocationID.x;\n",
+        local_size);
+    enum { NV = 32 };
+    for (int i = 0; i < NV; i++)
+        len += snprintf(glsl + len, sizeof(glsl) - len,
+                        "    vec4 v%d = inp[idx + %d];\n", i, i);
+    len += snprintf(glsl + len, sizeof(glsl) - len,
+                    "    for (int k = 0; k < 8; k++) {\n");
+    for (int i = 0; i < NV; i++)
+        len += snprintf(glsl + len, sizeof(glsl) - len,
+                        "        v%d = v%d * 1.01 + inp[idx + %d];\n",
+                        i, i, i);
+    len += snprintf(glsl + len, sizeof(glsl) - len,
+                    "    }\n"
+                    "    vec4 s = vec4(0.0);\n");
+    for (int i = 0; i < NV; i++)
+        len += snprintf(glsl + len, sizeof(glsl) - len,
+                        "    s += v%d;\n", i);
+    snprintf(glsl + len, sizeof(glsl) - len,
+             "    outp[idx] = s;\n"
+             "}\n");
+
+    struct pl_desc descs[2] = {
+        {
+            .name = "inp",
+            .type = PL_DESC_BUF_STORAGE,
+            .binding = 0,
+            .access = PL_DESC_ACCESS_READONLY,
+        }, {
+            .name = "outp",
+            .type = PL_DESC_BUF_STORAGE,
+            .binding = 1,
+            .access = PL_DESC_ACCESS_WRITEONLY,
+        },
+    };
+    return pl_pass_create(gpu, pl_pass_params(
+        .type = PL_PASS_COMPUTE,
+        .glsl_shader = glsl,
+        .descriptors = descs,
+        .num_descriptors = PL_ARRAY_SIZE(descs),
+    ));
+}
+
+static void metal_workgroup_limit_tests(pl_gpu gpu)
+{
+    // Advertised generator limits must never exceed the device dimensions.
+    id<MTLDevice> dev = mtl_device(gpu);
+    MTLSize dev_max = dev.maxThreadsPerThreadgroup;
+    REQUIRE(gpu->glsl.max_group_size[0] <= dev_max.width);
+    REQUIRE(gpu->glsl.max_group_size[1] <= dev_max.height);
+    REQUIRE(gpu->glsl.max_group_size[2] <= dev_max.depth);
+
+    // Compute pass with a full 512-thread group (the generator cap), then
+    // dispatch multiple groups and verify both the cached pipeline limit and
+    // all output indices.
+    metal_compute_fill_verify(gpu, 512, 1, 2, 1);
+    metal_compute_fill_verify(gpu, 32, 16, 1, 1);
+
+    // Explicit passes are allowed to use sizes above the generator cap when
+    // the compiled pipeline's own maxTotalThreadsPerThreadgroup supports it.
+    pl_pass probe = metal_compute_fill_pass(gpu, 32, 1, 1);
+    REQUIRE(probe);
+    struct pl_pass_metal *probe_pm = PL_PRIV(probe);
+    NSUInteger probe_max = probe_pm->max_threads_per_threadgroup;
+    pl_pass_destroy(gpu, &probe);
+    if (probe_max >= 1024 && dev_max.width >= 1024)
+        metal_compute_fill_verify(gpu, 1024, 1, 1, 1);
+
+    // A register-heavy kernel with a larger local_size than its pipeline
+    // limit must fail at pass creation instead of silently dispatching.
+    pl_pass heavy = metal_heavy_compute_pass(gpu, 512);
+    if (heavy) {
+        // Some future GPU may fit this kernel at 512 threads; in that case
+        // its cached limit must genuinely cover the requested size.
+        struct pl_pass_metal *hpm = PL_PRIV(heavy);
+        REQUIRE(hpm->max_threads_per_threadgroup >= 512);
+        pl_pass_destroy(gpu, &heavy);
+        printf("metal: heavy 512-thread pass fits this GPU\n");
+    } else {
+        REQUIRE(!pl_gpu_is_failed(gpu));
+        printf("metal: over-limit compute pass creation rejected\n");
+    }
+
+    printf("metal: per-pipeline workgroup cache and dispatch ok\n");
+}
+
+static void metal_cached_limit_failure_test(pl_log log)
+{
+    pl_metal m = pl_metal_create(log, NULL);
+    if (!m) {
+        printf("metal: no Metal device for cached limit test - skipping\n");
+        return;
+    }
+    pl_gpu gpu = m->gpu;
+
+    pl_pass pass = metal_compute_fill_pass(gpu, 32, 1, 1);
+    REQUIRE(pass);
+    struct pl_pass_metal *pm = PL_PRIV(pass);
+    REQUIRE(pm->max_threads_per_threadgroup >= 32);
+
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = 32 * sizeof(uint32_t) * 4,
+        .storable = true,
+        .host_readable = true,
+        .initial_data = (uint32_t[32 * 4]) { [0 ... 32 * 4 - 1] = 0xdeadbeefu },
+    ));
+    REQUIRE(buf);
+
+    // Simulate a cached limit lower than the pass's local size to exercise
+    // the cached validation seam without needing a GPU-specific heavy shader.
+    pm->max_threads_per_threadgroup = 31;
+    pl_pass_run(gpu, pl_pass_run_params(
+        .pass = pass,
+        .desc_bindings = &(struct pl_desc_binding) { .object = buf },
+        .compute_groups = { 1, 1, 1 },
+    ));
+    REQUIRE(pl_gpu_is_failed(gpu));
+
+    struct pl_gpu_metal *gp = PL_PRIV(gpu);
+    REQUIRE(!gp->pending_work);
+
+    uint32_t out[32 * 4] = { 0 };
+    REQUIRE(pl_buf_read(gpu, buf, 0, out, sizeof(out)));
+    for (int i = 0; i < PL_ARRAY_SIZE(out); i++)
+        REQUIRE(out[i] == 0xdeadbeefu);
+
+    pl_buf_destroy(gpu, &buf);
+    pl_pass_destroy(gpu, &pass);
+    pl_metal_destroy(&m);
+    printf("metal: cached over-limit dispatch rejected without encoding\n");
+}
+
 static void metal_readwrite_tests(pl_gpu gpu)
 {
     pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
@@ -1624,6 +1848,9 @@ int main()
     // ---- all READWRITE formats as read_write storage images ----
     metal_readwrite_tests(gpu);
 
+    // ---- per-pipeline compute workgroup limits ----
+    metal_workgroup_limit_tests(gpu);
+
     // ---- completion-driven GPU timers ----
     metal_timer_tests(gpu);
 
@@ -1642,6 +1869,9 @@ int main()
     printf("metal: pl_texture_tests passed\n");
     gpu_shader_tests(gpu);
     printf("metal: gpu_shader_tests passed\n");
+
+    // ---- cached limit validation failure path (uses its own GPU) ----
+    metal_cached_limit_failure_test(log);
 
     pl_metal_destroy(&metal);
     pl_log_destroy(&log);
