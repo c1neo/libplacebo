@@ -14,7 +14,8 @@ foreach t : tests
   endif
   if t == 'metal.m'
     deps += dependency('appleframeworks',
-                       modules: ['Metal', 'Foundation', 'QuartzCore', 'CoreGraphics', 'IOSurface'])
+                       modules: ['Metal', 'Foundation', 'QuartzCore',
+                                 'CoreGraphics', 'IOSurface', 'CoreVideo'])
   endif
   sources = []
   if gpu_tests.contains(t)

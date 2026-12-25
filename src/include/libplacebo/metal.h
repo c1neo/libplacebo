@@ -111,6 +111,79 @@ PL_API pl_swapchain pl_metal_create_swapchain(pl_metal metal,
 // Wrap an externally-owned MTLTexture (bridged to void *) as a renderable pl_tex.
 PL_API pl_tex pl_metal_wrap_tex(pl_metal metal, void *mtl_texture);
 
+// LRU cache of pl_tex wrappers for external MTLTextures, e.g. plane textures
+// obtained from CoreVideo's CVMetalTextureCache. This is a generic wrapper
+// cache plus CoreVideo reference helper, not a VideoToolbox decoder or
+// CVPixelBuffer pool implementation.
+//
+// Entries are keyed by (mtl_texture, format, w, h). Only plain 2D textures
+// (MTLTextureType2D, arrayLength 1, depth 1, one mip level, not multisampled)
+// are supported. format must belong to the cache's gpu and match the texture's
+// pixel format, and the MTLTexture must belong to the gpu's MTLDevice. Callers
+// must pass a live MTLTexture/CVMetalTextureRef; stale or destroyed raw
+// handles are unsafe and cannot be detected. Mismatched format, dimensions,
+// type, or device are rejected with NULL instead of aliasing a wrapper.
+//
+// Ownership contract:
+// - get()/get_corevideo() return an acquired wrapper reference. Each
+//   successful call must be balanced by exactly one release(cache, tex) or
+//   pl_tex_destroy(gpu, &tex).
+// - The cache holds wrappers until cleared, evicted (LRU prefers evicting
+//   entries with no acquired references, falling back to LRU detach only when
+//   all entries are pinned), or destroyed. Detached entries stay alive for
+//   their acquired references.
+// - release() and pl_tex_destroy() validate ownership and reference count.
+//   Pass the owning cache to release(); pass NULL only for wrappers detached
+//   by a cache that has since been destroyed. Extra/foreign releases on live
+//   wrappers are rejected (extra calls log an error). pl_tex_destroy() on a
+//   cached wrapper detaches it from the cache and consumes one acquired
+//   reference; other acquired references keep the wrapper alive until released.
+// - The cache is bound to its Metal gpu and must be destroyed before
+//   pl_metal_destroy()/pl_gpu_destroy(). If the gpu is destroyed first, cached
+//   entries are invalidated automatically: get() returns NULL and the cache
+//   remains safe to destroy, while acquired wrappers may still be released
+//   (freed without touching the gpu) but must not be used for GPU work.
+// - Retaining an MTLTexture alone does not prevent CoreVideo/VideoToolbox
+//   decoder pools from recycling the backing CVPixelBuffer. Callers of plain
+//   get() must retain the CVMetalTextureRef/CVPixelBuffer while the wrapper is
+//   in use. get_corevideo() retains the CVMetalTextureRef (and its pixel
+//   buffer) only while the entry has acquired clients; when the last acquired
+//   client releases/destroys the wrapper, the CV pin is dropped and idle cached
+//   entries keep only the MTLTexture. Distinct CV refs seen on hits stay
+//   retained until all acquired clients release so existing clients are never
+//   left unpinned.
+//
+// Not thread-safe; use from the render thread only.
+typedef struct pl_metal_tex_cache_t *pl_metal_tex_cache;
+
+struct pl_metal_tex_cache_params {
+    // Maximum number of cached wrappers (0 = default 64).
+    int max_entries;
+};
+#define pl_metal_tex_cache_params(...) \
+    (&(struct pl_metal_tex_cache_params) { __VA_ARGS__ })
+
+PL_API pl_metal_tex_cache pl_metal_tex_cache_create(pl_metal metal,
+    const struct pl_metal_tex_cache_params *params);
+PL_API void pl_metal_tex_cache_destroy(pl_metal_tex_cache *cache);
+PL_API void pl_metal_tex_cache_clear(pl_metal_tex_cache cache);
+
+// Acquire a cached wrapper for an MTLTexture.
+PL_API pl_tex pl_metal_tex_cache_get(pl_metal_tex_cache cache,
+    void *mtl_texture, pl_fmt format, int w, int h);
+
+// Acquire a cached wrapper from a CVMetalTextureRef (bridged to void *). The
+// cache retains the CVMetalTextureRef (and therefore its CVPixelBuffer) while
+// the wrapper has acquired clients; the caller may release its own reference
+// after this call returns.
+PL_API pl_tex pl_metal_tex_cache_get_corevideo(pl_metal_tex_cache cache,
+    void *cv_metal_texture, pl_fmt format, int w, int h);
+
+// Drop one acquired wrapper reference. cache must be the owning cache, or
+// NULL for a wrapper detached by a destroyed cache. Extra or foreign releases
+// are rejected.
+PL_API void pl_metal_tex_cache_release(pl_metal_tex_cache cache, pl_tex tex);
+
 // MetalFX spatial upscaler (classic MTLFXSpatialScaler).
 typedef struct pl_metal_fx_t *pl_metal_fx;
 

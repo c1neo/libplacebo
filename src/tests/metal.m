@@ -10,6 +10,7 @@
 
 #import <QuartzCore/CAEDRMetadata.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurfaceRef.h>
 
 #include <pthread.h>
@@ -1577,6 +1578,541 @@ static void metal_swapchain_display_tests(pl_metal metal)
     printf("metal: swapchain display fallback/reset/EDR metadata tests ok\n");
 }
 
+static id<MTLTexture> metal_test_texture_device(id<MTLDevice> dev,
+    MTLPixelFormat pf, int w, int h)
+{
+    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+    desc.pixelFormat = pf;
+    desc.width = (NSUInteger) w;
+    desc.height = (NSUInteger) h;
+    desc.depth = 1;
+    desc.mipmapLevelCount = 1;
+    desc.sampleCount = 1;
+    desc.textureType = MTLTextureType2D;
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+    [desc release];
+    return tex; // +1
+}
+
+static id<MTLTexture> metal_test_texture(pl_metal metal, MTLPixelFormat pf,
+                                         int w, int h)
+{
+    return metal_test_texture_device((__bridge id<MTLDevice>) metal->device,
+                                     pf, w, h);
+}
+
+static CVPixelBufferRef metal_test_pixel_buffer(int w, int h)
+{
+    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+    if (!attrs)
+        return NULL;
+    CFDictionarySetValue(attrs, kCVPixelBufferMetalCompatibilityKey,
+                         kCFBooleanTrue);
+    CFDictionaryRef io_props = CFDictionaryCreate(kCFAllocatorDefault,
+        NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey,
+                         io_props);
+    CFRelease(io_props);
+    CVPixelBufferRef pbuf = NULL;
+    CVReturn err = CVPixelBufferCreate(kCFAllocatorDefault, w, h,
+        kCVPixelFormatType_32BGRA, attrs, &pbuf);
+    CFRelease(attrs);
+    return err == kCVReturnSuccess ? pbuf : NULL;
+}
+
+static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
+{
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    pl_fmt r8 = pl_find_named_fmt(gpu, "r8");
+    pl_fmt bgra8 = pl_find_named_fmt(gpu, "bgra8");
+    REQUIRE(rgba8 && r8 && bgra8);
+
+    id<MTLTexture> texA = metal_test_texture(metal, MTLPixelFormatRGBA8Unorm,
+                                             4, 4);
+    id<MTLTexture> texB = metal_test_texture(metal, MTLPixelFormatRGBA8Unorm,
+                                             8, 8);
+    id<MTLTexture> texC = metal_test_texture(metal, MTLPixelFormatRGBA8Unorm,
+                                             4, 4);
+    REQUIRE(texA && texB && texC);
+    REQUIRE(texA.retainCount == 1);
+    REQUIRE(texB.retainCount == 1);
+
+    // Hit/reuse, mismatch rejection, clear while acquired, and wrapper
+    // lifetime under the MTL_TEX import's retain.
+    pl_metal_tex_cache cache = pl_metal_tex_cache_create(metal,
+        pl_metal_tex_cache_params(.max_entries = 2));
+    REQUIRE(cache);
+    REQUIRE(!pl_metal_tex_cache_get(cache, NULL, rgba8, 4, 4));
+    REQUIRE(!pl_metal_tex_cache_get(NULL, (__bridge void *) texA,
+                                    rgba8, 4, 4));
+
+    pl_tex a1 = pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                       rgba8, 4, 4);
+    REQUIRE(a1);
+    REQUIRE(texA.retainCount == 2);
+    pl_tex a2 = pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                       rgba8, 4, 4);
+    REQUIRE(a2 == a1);
+    REQUIRE(texA.retainCount == 2);
+    pl_metal_tex_cache_release(cache, a2);
+    REQUIRE(texA.retainCount == 2);
+
+    REQUIRE(!pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                    r8, 4, 4));
+    REQUIRE(!pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                    rgba8, 8, 4));
+    REQUIRE(!pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                    rgba8, 4, 8));
+    pl_tex a3 = pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                       rgba8, 4, 4);
+    REQUIRE(a3 == a1);
+    pl_metal_tex_cache_release(cache, a3);
+    pl_metal_tex_cache_release(cache, a1);
+    REQUIRE(texA.retainCount == 2); // cache still owns the wrapper
+
+    // Extra release is rejected without damaging the cached wrapper.
+    pl_metal_tex_cache_release(cache, a1);
+    pl_metal_tex_cache_release(cache, a1);
+    REQUIRE(texA.retainCount == 2);
+    pl_tex a_again = pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                            rgba8, 4, 4);
+    REQUIRE(a_again == a1);
+    // Wrong cache or NULL for a live cache is rejected without dropping refs.
+    pl_metal_tex_cache wrong = pl_metal_tex_cache_create(metal, NULL);
+    REQUIRE(wrong);
+    pl_metal_tex_cache_release(wrong, a_again);
+    pl_metal_tex_cache_release(NULL, a_again);
+    REQUIRE(texA.retainCount == 2);
+    pl_metal_tex_cache_release(cache, a_again);
+    pl_metal_tex_cache_destroy(&wrong);
+
+    // Foreign release must be ignored and must not touch the foreign texture.
+    pl_tex foreign = pl_tex_create(gpu, pl_tex_params(
+        .w = 2, .h = 2, .format = rgba8, .sampleable = true));
+    REQUIRE(foreign);
+    pl_metal_tex_cache_release(cache, foreign);
+    REQUIRE(foreign != NULL);
+    pl_tex_destroy(gpu, &foreign);
+    // A foreign-backend public wrapper without MTL_TEX import must be rejected
+    // before any backend-private layout is touched.
+    struct pl_tex_t foreign_backend = {
+        .params = { .import_handle = PL_HANDLE_HOST_PTR },
+    };
+    pl_metal_tex_cache_release(cache, &foreign_backend);
+
+    pl_tex a_hold = pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                           rgba8, 4, 4);
+    REQUIRE(a_hold == a1);
+    pl_metal_tex_cache_clear(cache);
+    REQUIRE(texA.retainCount == 2); // cleared, but acquired ref keeps it alive
+    pl_tex a_new = pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                          rgba8, 4, 4);
+    REQUIRE(a_new && a_new != a_hold);
+    REQUIRE(texA.retainCount == 3);
+    pl_metal_tex_cache_clear(cache);
+    pl_metal_tex_cache_release(cache, a_new);
+    REQUIRE(texA.retainCount == 2);
+    pl_metal_tex_cache_release(cache, a_hold);
+    REQUIRE(texA.retainCount == 1);
+
+    pl_tex a_final = pl_metal_tex_cache_get(cache, (__bridge void *) texA,
+                                            rgba8, 4, 4);
+    REQUIRE(a_final);
+    pl_metal_tex_cache_release(cache, a_final);
+    pl_metal_tex_cache_clear(cache);
+    REQUIRE(texA.retainCount == 1);
+    pl_metal_tex_cache_destroy(&cache);
+    REQUIRE(!cache);
+
+    // pl_tex_destroy() on a cached wrapper detaches it from the cache and
+    // consumes one acquired ref; other acquired refs keep it alive.
+    pl_metal_tex_cache dcache = pl_metal_tex_cache_create(metal,
+        pl_metal_tex_cache_params(.max_entries = 2));
+    REQUIRE(dcache);
+    pl_tex d1 = pl_metal_tex_cache_get(dcache, (__bridge void *) texA,
+                                       rgba8, 4, 4);
+    pl_tex d2 = pl_metal_tex_cache_get(dcache, (__bridge void *) texA,
+                                       rgba8, 4, 4);
+    REQUIRE(d1 && d2 == d1);
+    REQUIRE(texA.retainCount == 2);
+    pl_tex_destroy(gpu, &d1);
+    REQUIRE(!d1);
+    REQUIRE(texA.retainCount == 2); // d2 still holds the old wrapper
+    REQUIRE(d2->params.w == 4 && d2->params.h == 4);
+
+    pl_tex dnew = pl_metal_tex_cache_get(dcache, (__bridge void *) texA,
+                                         rgba8, 4, 4);
+    REQUIRE(dnew && dnew != d2); // old entry was detached from the cache
+    REQUIRE(texA.retainCount == 3);
+    pl_metal_tex_cache_release(dcache, dnew);
+    pl_metal_tex_cache_clear(dcache);
+    REQUIRE(texA.retainCount == 2); // old detached wrapper still pinned by d2
+    pl_tex_destroy(gpu, &d2);
+    REQUIRE(!d2);
+    REQUIRE(texA.retainCount == 1);
+
+    // Destroying a cached wrapper with a single acquired ref frees it.
+    pl_tex dsolo = pl_metal_tex_cache_get(dcache, (__bridge void *) texA,
+                                          rgba8, 4, 4);
+    REQUIRE(dsolo);
+    REQUIRE(texA.retainCount == 2);
+    pl_tex_destroy(gpu, &dsolo);
+    REQUIRE(!dsolo);
+    REQUIRE(texA.retainCount == 1);
+    pl_metal_tex_cache_destroy(&dcache);
+    REQUIRE(!dcache);
+
+    // LRU eviction prefers unpinned entries even if they are newer.
+    pl_metal_tex_cache evict = pl_metal_tex_cache_create(metal,
+        pl_metal_tex_cache_params(.max_entries = 2));
+    REQUIRE(evict);
+    pl_tex p = pl_metal_tex_cache_get(evict, (__bridge void *) texA,
+                                      rgba8, 4, 4);
+    pl_tex u = pl_metal_tex_cache_get(evict, (__bridge void *) texB,
+                                      rgba8, 8, 8);
+    REQUIRE(p && u);
+    pl_metal_tex_cache_release(evict, u); // B is now unpinned but newer than A
+    pl_tex n = pl_metal_tex_cache_get(evict, (__bridge void *) texC,
+                                      rgba8, 4, 4);
+    REQUIRE(n);
+    REQUIRE(texA.retainCount == 2); // pinned A stayed cached
+    REQUIRE(texB.retainCount == 1); // unpinned B wrapper was evicted/freed
+    REQUIRE(texC.retainCount == 2);
+    pl_tex p2 = pl_metal_tex_cache_get(evict, (__bridge void *) texA,
+                                       rgba8, 4, 4);
+    REQUIRE(p2 == p);
+    pl_metal_tex_cache_release(evict, p2);
+
+    // If all entries are pinned, fall back to LRU detaching (still safe).
+    pl_tex m = pl_metal_tex_cache_get(evict, (__bridge void *) texB,
+                                      rgba8, 8, 8);
+    REQUIRE(m);
+    REQUIRE(texC.retainCount == 2); // detached C wrapper still alive via n
+    REQUIRE(n->params.w == 4 && n->params.h == 4);
+    REQUIRE(texB.retainCount == 2);
+    // Destroy while pinned wrappers exist: owners clear, wrappers survive and
+    // release(NULL, tex) frees them without touching the destroyed cache.
+    pl_metal_tex_cache_destroy(&evict);
+    REQUIRE(!evict);
+    REQUIRE(texA.retainCount == 2);
+    REQUIRE(texB.retainCount == 2);
+    REQUIRE(texC.retainCount == 2);
+    pl_metal_tex_cache_release(NULL, n);
+    REQUIRE(texC.retainCount == 1);
+    pl_metal_tex_cache_release(NULL, m);
+    pl_metal_tex_cache_release(NULL, p);
+    REQUIRE(texA.retainCount == 1);
+    REQUIRE(texB.retainCount == 1);
+
+    // Non-2D / mipmapped / array / 3D textures are rejected.
+    {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>) metal->device;
+        pl_metal_tex_cache bad = pl_metal_tex_cache_create(metal,
+            pl_metal_tex_cache_params(.max_entries = 2));
+        REQUIRE(bad);
+
+        MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+        desc.textureType = MTLTextureType2DArray;
+        desc.arrayLength = 2;
+        desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        desc.width = 4;
+        desc.height = 4;
+        desc.depth = 1;
+        desc.mipmapLevelCount = 1;
+        desc.sampleCount = 1;
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> arr = [dev newTextureWithDescriptor:desc];
+        [desc release];
+        REQUIRE(arr);
+        REQUIRE(!pl_metal_tex_cache_get(bad, (__bridge void *) arr,
+                                        rgba8, 4, 4));
+        [arr release];
+
+        desc = [[MTLTextureDescriptor alloc] init];
+        desc.textureType = MTLTextureType2D;
+        desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        desc.width = 4;
+        desc.height = 4;
+        desc.depth = 1;
+        desc.mipmapLevelCount = 2;
+        desc.sampleCount = 1;
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> mips = [dev newTextureWithDescriptor:desc];
+        [desc release];
+        REQUIRE(mips);
+        REQUIRE(!pl_metal_tex_cache_get(bad, (__bridge void *) mips,
+                                        rgba8, 4, 4));
+        [mips release];
+
+        desc = [[MTLTextureDescriptor alloc] init];
+        desc.textureType = MTLTextureType3D;
+        desc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        desc.width = 4;
+        desc.height = 4;
+        desc.depth = 2;
+        desc.mipmapLevelCount = 1;
+        desc.sampleCount = 1;
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> vol = [dev newTextureWithDescriptor:desc];
+        [desc release];
+        REQUIRE(vol);
+        REQUIRE(!pl_metal_tex_cache_get(bad, (__bridge void *) vol,
+                                        rgba8, 4, 4));
+        [vol release];
+
+        pl_metal_tex_cache_destroy(&bad);
+    }
+
+    // CoreVideo CVMetalTextureRef helper pins only while acquired clients exist.
+    {
+        id<MTLDevice> dev = (__bridge id<MTLDevice>) metal->device;
+        const int W = 8, H = 8;
+        CVPixelBufferRef pbuf = metal_test_pixel_buffer(W, H);
+        REQUIRE(pbuf);
+        CVMetalTextureCacheRef cv_cache = NULL;
+        CVReturn err = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, dev,
+                                                 NULL, &cv_cache);
+        REQUIRE(err == kCVReturnSuccess && cv_cache);
+        CVMetalTextureRef cvtex = NULL;
+        err = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
+            cv_cache, pbuf, NULL, MTLPixelFormatBGRA8Unorm, W, H, 0, &cvtex);
+        REQUIRE(err == kCVReturnSuccess && cvtex);
+        id<MTLTexture> mtex = CVMetalTextureGetTexture(cvtex);
+        REQUIRE(mtex);
+        CVMetalTextureRef cvtex2 = NULL;
+        err = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
+            cv_cache, pbuf, NULL, MTLPixelFormatBGRA8Unorm, W, H, 0, &cvtex2);
+        REQUIRE(err == kCVReturnSuccess && cvtex2);
+        id<MTLTexture> mtex2 = CVMetalTextureGetTexture(cvtex2);
+        REQUIRE(mtex2);
+
+        pl_metal_tex_cache cv_store = pl_metal_tex_cache_create(metal,
+            pl_metal_tex_cache_params(.max_entries = 4));
+        REQUIRE(cv_store);
+        CFIndex base = CFGetRetainCount(cvtex);
+        CFIndex base2 = CFGetRetainCount(cvtex2);
+
+        // Same CV ref hits share one retain; idle cached entry drops the pin.
+        pl_tex cv1 = pl_metal_tex_cache_get_corevideo(cv_store,
+            (__bridge void *) cvtex, bgra8, W, H);
+        REQUIRE(cv1);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_tex cv2 = pl_metal_tex_cache_get_corevideo(cv_store,
+            (__bridge void *) cvtex, bgra8, W, H);
+        REQUIRE(cv2 == cv1);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_metal_tex_cache_release(cv_store, cv2);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_metal_tex_cache_release(cv_store, cv1);
+        REQUIRE(CFGetRetainCount(cvtex) == base); // idle entry holds MTLTexture only
+
+        // Mixed plain get + get_corevideo on the same cached wrapper.
+        pl_tex plain1 = pl_metal_tex_cache_get(cv_store,
+            (__bridge void *) mtex, bgra8, W, H);
+        REQUIRE(plain1 == cv1);
+        REQUIRE(CFGetRetainCount(cvtex) == base);
+        pl_tex cvc = pl_metal_tex_cache_get_corevideo(cv_store,
+            (__bridge void *) cvtex, bgra8, W, H);
+        REQUIRE(cvc == plain1);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_metal_tex_cache_release(cv_store, plain1);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1); // cvc still needs pin
+        pl_metal_tex_cache_release(cv_store, cvc);
+        REQUIRE(CFGetRetainCount(cvtex) == base);
+
+        // Reverse order: CV acquired first, plain client keeps pin alive.
+        pl_tex cvd = pl_metal_tex_cache_get_corevideo(cv_store,
+            (__bridge void *) cvtex, bgra8, W, H);
+        pl_tex plain2 = pl_metal_tex_cache_get(cv_store,
+            (__bridge void *) mtex, bgra8, W, H);
+        REQUIRE(cvd == plain2);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_metal_tex_cache_release(cv_store, cvd);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_metal_tex_cache_release(cv_store, plain2);
+        REQUIRE(CFGetRetainCount(cvtex) == base);
+
+        // Mixed distinct CV refs on a hit must not release a pin in use.
+        if (mtex2 == mtex) {
+            pl_tex m1 = pl_metal_tex_cache_get_corevideo(cv_store,
+                (__bridge void *) cvtex, bgra8, W, H);
+            pl_tex m2 = pl_metal_tex_cache_get_corevideo(cv_store,
+                (__bridge void *) cvtex2, bgra8, W, H);
+            REQUIRE(m1 == m2);
+            REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+            REQUIRE(CFGetRetainCount(cvtex2) == base2 + 1);
+            pl_metal_tex_cache_release(cv_store, m1);
+            REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+            REQUIRE(CFGetRetainCount(cvtex2) == base2 + 1);
+            pl_metal_tex_cache_release(cv_store, m2);
+            REQUIRE(CFGetRetainCount(cvtex) == base);
+            REQUIRE(CFGetRetainCount(cvtex2) == base2);
+            printf("metal: mixed CVMetalTextureRef hit pins ok\n");
+        } else {
+            pl_tex m2 = pl_metal_tex_cache_get_corevideo(cv_store,
+                (__bridge void *) cvtex2, bgra8, W, H);
+            REQUIRE(m2 && m2 != cv1);
+            REQUIRE(CFGetRetainCount(cvtex2) == base2 + 1);
+            pl_metal_tex_cache_release(cv_store, m2);
+            REQUIRE(CFGetRetainCount(cvtex2) == base2);
+            printf("metal: distinct CVMetalTextureRef entries ok\n");
+        }
+
+        // pl_tex_destroy() on a CV-acquired wrapper releases the pin when the
+        // last acquired reference is consumed.
+        pl_tex cvd1 = pl_metal_tex_cache_get_corevideo(cv_store,
+            (__bridge void *) cvtex, bgra8, W, H);
+        pl_tex cvd2 = pl_metal_tex_cache_get(cv_store,
+            (__bridge void *) mtex, bgra8, W, H);
+        REQUIRE(cvd1 == cvd2);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_tex_destroy(gpu, &cvd1);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1); // cvd2 still acquired
+        REQUIRE(cvd2->params.w == W && cvd2->params.h == H);
+        pl_tex_destroy(gpu, &cvd2);
+        REQUIRE(CFGetRetainCount(cvtex) == base);
+        pl_tex cvd3 = pl_metal_tex_cache_get_corevideo(cv_store,
+            (__bridge void *) cvtex, bgra8, W, H);
+        REQUIRE(cvd3);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_tex_destroy(gpu, &cvd3);
+        REQUIRE(CFGetRetainCount(cvtex) == base);
+
+        // Clear detaches while acquired; pin stays until release.
+        pl_tex cv_clear = pl_metal_tex_cache_get_corevideo(cv_store,
+            (__bridge void *) cvtex, bgra8, W, H);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_metal_tex_cache_clear(cv_store);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_metal_tex_cache_release(cv_store, cv_clear);
+        REQUIRE(CFGetRetainCount(cvtex) == base);
+
+        // Destroy cache while a CV wrapper is pinned; release(NULL, ...) drops
+        // both client ref and CV pin.
+        pl_tex cv_hold = pl_metal_tex_cache_get_corevideo(cv_store,
+            (__bridge void *) cvtex, bgra8, W, H);
+        REQUIRE(cv_hold);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_metal_tex_cache_destroy(&cv_store);
+        REQUIRE(CFGetRetainCount(cvtex) == base + 1);
+        pl_metal_tex_cache_release(NULL, cv_hold);
+        REQUIRE(CFGetRetainCount(cvtex) == base);
+
+        CFRelease(cvtex);
+        CFRelease(cvtex2);
+        CVMetalTextureCacheFlush(cv_cache, 0);
+        CFRelease(cv_cache);
+        CVPixelBufferRelease(pbuf);
+    }
+
+    // Textures from another MTLDevice are rejected for both entry points.
+    {
+        NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+        id<MTLDevice> main_dev = (__bridge id<MTLDevice>) metal->device;
+        id<MTLDevice> other_dev = nil;
+        for (id<MTLDevice> d in devices) {
+            if (d != main_dev) {
+                other_dev = d;
+                break;
+            }
+        }
+        if (other_dev) {
+            id<MTLTexture> cross = metal_test_texture_device(other_dev,
+                MTLPixelFormatRGBA8Unorm, 4, 4);
+            REQUIRE(cross);
+            pl_metal_tex_cache cross_cache = pl_metal_tex_cache_create(metal,
+                pl_metal_tex_cache_params(.max_entries = 2));
+            REQUIRE(cross_cache);
+            REQUIRE(!pl_metal_tex_cache_get(cross_cache,
+                (__bridge void *) cross, rgba8, 4, 4));
+
+            const int W = 8, H = 8;
+            CVPixelBufferRef pbuf = metal_test_pixel_buffer(W, H);
+            REQUIRE(pbuf);
+            CVMetalTextureCacheRef other_cv_cache = NULL;
+            CVReturn err = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL,
+                other_dev, NULL, &other_cv_cache);
+            REQUIRE(err == kCVReturnSuccess && other_cv_cache);
+            CVMetalTextureRef other_cvtex = NULL;
+            err = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault,
+                other_cv_cache, pbuf, NULL, MTLPixelFormatBGRA8Unorm, W, H, 0,
+                &other_cvtex);
+            REQUIRE(err == kCVReturnSuccess && other_cvtex);
+            REQUIRE(!pl_metal_tex_cache_get_corevideo(cross_cache,
+                (__bridge void *) other_cvtex, bgra8, W, H));
+
+            CFRelease(other_cvtex);
+            CVMetalTextureCacheFlush(other_cv_cache, 0);
+            CFRelease(other_cv_cache);
+            CVPixelBufferRelease(pbuf);
+            [cross release];
+            pl_metal_tex_cache_destroy(&cross_cache);
+            printf("metal: cross-device texture rejection ok\n");
+        } else {
+            printf("metal: only one Metal device - cross-device test skipped\n");
+        }
+        [devices release];
+    }
+
+    // Cache/gpu teardown order: gpu destroy invalidates caches, frees
+    // unpinned entries, and leaves pinned wrappers releasable without gpu.
+    {
+        pl_metal m2 = pl_metal_create(log, pl_metal_params(
+            .device = metal->device));
+        REQUIRE(m2);
+        pl_fmt m2_rgba8 = pl_find_named_fmt(m2->gpu, "rgba8");
+        REQUIRE(m2_rgba8 && m2_rgba8 != rgba8);
+        id<MTLTexture> texG1 = metal_test_texture(metal,
+            MTLPixelFormatRGBA8Unorm, 4, 4);
+        id<MTLTexture> texG2 = metal_test_texture(metal,
+            MTLPixelFormatRGBA8Unorm, 4, 4);
+        REQUIRE(texG1 && texG2);
+        pl_metal_tex_cache gcache = pl_metal_tex_cache_create(m2,
+            pl_metal_tex_cache_params(.max_entries = 2));
+        REQUIRE(gcache);
+        REQUIRE(!pl_metal_tex_cache_get(gcache, (__bridge void *) texG1,
+                                        rgba8, 4, 4)); // format from other gpu
+        pl_tex g_pin = pl_metal_tex_cache_get(gcache,
+            (__bridge void *) texG1, m2_rgba8, 4, 4);
+        REQUIRE(g_pin);
+        pl_tex g_unpin = pl_metal_tex_cache_get(gcache,
+            (__bridge void *) texG2, m2_rgba8, 4, 4);
+        REQUIRE(g_unpin);
+        pl_metal_tex_cache_release(gcache, g_unpin);
+        REQUIRE(texG1.retainCount == 2);
+        REQUIRE(texG2.retainCount == 2);
+
+        pl_metal_destroy(&m2);
+        REQUIRE(!m2);
+        REQUIRE(texG2.retainCount == 1); // unpinned wrapper freed at teardown
+        REQUIRE(texG1.retainCount == 2); // pinned wrapper survives to release
+        // cache->gpu is NULL after teardown, so this returns NULL before any
+        // format dereference (use a still-live format from the main gpu).
+        REQUIRE(!pl_metal_tex_cache_get(gcache, (__bridge void *) texG1,
+                                        rgba8, 4, 4));
+        pl_metal_tex_cache_clear(gcache);
+        pl_metal_tex_cache_release(gcache, g_pin);
+        REQUIRE(texG1.retainCount == 1);
+        pl_metal_tex_cache_destroy(&gcache);
+        REQUIRE(!gcache);
+        [texG1 release];
+        [texG2 release];
+    }
+
+    [texA release];
+    [texB release];
+    [texC release];
+    printf("metal: external MTLTexture wrapper cache ok\n");
+}
+
 int main()
 {
     pl_log log = pl_test_logger();
@@ -1797,6 +2333,9 @@ int main()
         pl_tex_destroy(gpu, &exp);
         printf("metal: MTL_TEX export/import round-trip ok\n");
     }
+
+    // ---- external MTLTexture wrapper cache ----
+    metal_tex_cache_tests(gpu, metal, log);
 
     // ---- swapchain lifecycle over a headless CAMetalLayer ----
     {

@@ -512,9 +512,40 @@ error:
     return NULL;
 }
 
-void mtl_tex_destroy(pl_gpu gpu, pl_tex tex)
+// Wrap an externally-owned MTLTexture through the public PL_HANDLE_MTL_TEX
+// import path. The backend import path takes its own retain of the texture and
+// releases it in pl_tex_destroy(), so we must not retain/release it here.
+pl_tex mtl_tex_wrap_external(pl_gpu gpu, void *mtl_texture, pl_fmt fmt,
+                             const char *debug_tag)
 {
-    (void) gpu;
+    id<MTLTexture> mtex = (__bridge id<MTLTexture>) mtl_texture;
+    if (!mtex || !fmt || mtex.width == 0 || mtex.height == 0)
+        return NULL;
+
+    const enum pl_fmt_caps caps = fmt->caps;
+    const MTLTextureUsage usage = mtex.usage;
+    const bool shader_read = !!(usage & MTLTextureUsageShaderRead);
+    const bool render_target = !!(usage & MTLTextureUsageRenderTarget);
+    struct pl_tex_params params = {0};
+    params.w = (int) mtex.width;
+    params.h = (int) mtex.height;
+    params.format = fmt;
+    params.sampleable   = !!(caps & PL_FMT_CAP_SAMPLEABLE) && shader_read;
+    params.renderable   = !!(caps & PL_FMT_CAP_RENDERABLE) && render_target;
+    params.storable     = false; // drawable/external textures aren't guaranteed
+    params.blit_src     = !!(caps & PL_FMT_CAP_BLITTABLE) && shader_read;
+    params.blit_dst     = !!(caps & PL_FMT_CAP_BLITTABLE) && render_target;
+    params.host_writable = false;
+    params.host_readable = false;
+    params.import_handle = PL_HANDLE_MTL_TEX;
+    params.shared_mem.handle.handle = mtl_texture;
+    params.shared_mem.plane = 0;
+    params.debug_tag = debug_tag;
+    return pl_tex_create(gpu, &params);
+}
+
+void mtl_tex_free_raw(pl_tex tex)
+{
     struct pl_tex_metal *tp = PL_PRIV(tex);
     // Metal command buffers retain referenced resources until completion, so
     // release immediately instead of blocking on the last GPU generation.
@@ -524,6 +555,18 @@ void mtl_tex_destroy(pl_gpu gpu, pl_tex tex)
             [(__bridge id<MTLTexture>) tp->tex release];
     }
     pl_free((void *) tex);
+}
+
+void mtl_tex_destroy(pl_gpu gpu, pl_tex tex)
+{
+    (void) gpu;
+    struct pl_tex_metal *tp = PL_PRIV(tex);
+    if (tp->cache_entry) {
+        // Cache-owned wrapper: let the cache drop ownership and refs.
+        mtl_tex_cache_destroy_tex(tex);
+        return;
+    }
+    mtl_tex_free_raw(tex);
 }
 
 void mtl_tex_invalidate(pl_gpu gpu, pl_tex tex)

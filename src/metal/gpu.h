@@ -63,6 +63,8 @@ struct mtl_stage_buf {
 
 struct pl_timer_t;
 struct mtl_callback_task;
+struct mtl_tex_cache_entry;
+struct pl_metal_tex_cache_t;
 
 struct pl_gpu_metal {
     struct pl_gpu_fns impl;
@@ -106,6 +108,11 @@ struct pl_gpu_metal {
     size_t num_stage_bufs;
     size_t cap_stage_bufs;
 
+    // Live external-texture caches/entries (tex_cache.m), invalidated when
+    // the gpu is destroyed.
+    struct pl_metal_tex_cache_t *tex_caches;
+    struct mtl_tex_cache_entry *tex_cache_entries;
+
     bool failed;            // permanent backend failure
     bool is_failed;         // alias kept for source compatibility
 
@@ -147,6 +154,7 @@ static inline MTLVertexFormat mtl_vertex_fmt(pl_fmt fmt)
 struct pl_tex_metal {
     void *tex;          // id<MTLTexture> (+1 retained)
     uint64_t last_gen;
+    void *cache_entry;  // owning pl_metal_tex_cache entry, if acquired from one
 };
 
 // Per-buffer private. MTLBuffer is Shared-storage (host-coherent on Apple
@@ -208,6 +216,11 @@ void    mtl_gpu_destroy(pl_gpu);
 bool    mtl_gpu_is_failed(pl_gpu);
 pl_tex  mtl_tex_create(pl_gpu, const struct pl_tex_params *);
 void    mtl_tex_destroy(pl_gpu, pl_tex);
+void    mtl_tex_free_raw(pl_tex);
+pl_tex  mtl_tex_wrap_external(pl_gpu, void *mtl_texture, pl_fmt fmt,
+                              const char *debug_tag);
+void    mtl_tex_cache_destroy_tex(pl_tex);
+void    mtl_tex_caches_gpu_destroy(struct pl_gpu_metal *p);
 void    mtl_tex_invalidate(pl_gpu, pl_tex);
 void    mtl_tex_clear_ex(pl_gpu, pl_tex, const union pl_clear_color);
 void    mtl_tex_blit(pl_gpu, const struct pl_tex_blit_params *);

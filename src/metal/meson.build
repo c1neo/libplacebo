@@ -15,8 +15,10 @@ if metal_build.allowed()
     'metal/metal.m',
     'metal/metal_fx.m',
     'metal/swapchain.m',
+    'metal/tex_cache.m',
   ]
   build_deps += dependency('appleframeworks',
-    modules: ['Metal', 'Foundation', 'QuartzCore', 'CoreGraphics', 'MetalFX'])
+    modules: ['Metal', 'Foundation', 'QuartzCore', 'CoreGraphics', 'MetalFX',
+              'CoreVideo'])
   build_deps += spirv_cross_dep
 endif

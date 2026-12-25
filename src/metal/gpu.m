@@ -466,6 +466,11 @@ void mtl_gpu_destroy(pl_gpu gpu)
     }
     mtl_drain_callbacks_impl(gpu, true);
 
+    // Invalidate live wrapper caches and release unpinned cached wrappers.
+    // Acquired wrappers stay alive until release(), which then frees them
+    // without touching the gpu.
+    mtl_tex_caches_gpu_destroy(p);
+
     for (int s = 0; s < PL_TEX_SAMPLE_MODE_COUNT; s++) {
         for (int a = 0; a < PL_TEX_ADDRESS_MODE_COUNT; a++) {
             if (p->samplers[s][a])

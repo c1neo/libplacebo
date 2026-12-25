@@ -387,37 +387,6 @@ static pl_fmt find_fmt_for_mtl(pl_gpu gpu, MTLPixelFormat pf, bool need_render_b
     return NULL;
 }
 
-// Wrap a MTLTexture through the public PL_HANDLE_MTL_TEX import path. The
-// backend import path takes its own retain of the texture and releases it in
-// pl_tex_destroy(), so we must not retain/release it here.
-static pl_tex create_imported_tex(pl_gpu gpu, id<MTLTexture> mtex, pl_fmt fmt,
-                                  const char *debug_tag)
-{
-    if (!mtex || !fmt || mtex.width == 0 || mtex.height == 0)
-        return NULL;
-
-    const enum pl_fmt_caps caps = fmt->caps;
-    const MTLTextureUsage usage = mtex.usage;
-    const bool shader_read = !!(usage & MTLTextureUsageShaderRead);
-    const bool render_target = !!(usage & MTLTextureUsageRenderTarget);
-    struct pl_tex_params params = {0};
-    params.w = (int) mtex.width;
-    params.h = (int) mtex.height;
-    params.format = fmt;
-    params.sampleable   = !!(caps & PL_FMT_CAP_SAMPLEABLE) && shader_read;
-    params.renderable   = !!(caps & PL_FMT_CAP_RENDERABLE) && render_target;
-    params.storable     = false; // drawable/external textures aren't guaranteed
-    params.blit_src     = !!(caps & PL_FMT_CAP_BLITTABLE) && shader_read;
-    params.blit_dst     = !!(caps & PL_FMT_CAP_BLITTABLE) && render_target;
-    params.host_writable = false;
-    params.host_readable = false;
-    params.import_handle = PL_HANDLE_MTL_TEX;
-    params.shared_mem.handle.handle = (__bridge void *) mtex;
-    params.shared_mem.plane = 0;
-    params.debug_tag = debug_tag;
-    return pl_tex_create(gpu, &params);
-}
-
 static bool layer_supports_edr(CAMetalLayer *layer)
 {
     // wantsExtendedDynamicRangeContent is available on macOS 10.11+, but
@@ -1126,7 +1095,8 @@ static bool mtl_sw_start_frame(pl_swapchain sw, struct pl_swapchain_frame *out)
                        mtex ? (unsigned long) mtex.pixelFormat : 0ul);
                 [drawable release];
             } else {
-                pl_tex fbo = create_imported_tex(sw->gpu, mtex, fmt, PL_DEBUG_TAG);
+                pl_tex fbo = mtl_tex_wrap_external(sw->gpu,
+                    (__bridge void *) mtex, fmt, PL_DEBUG_TAG);
                 if (!fbo) {
                     PL_ERR(sw, "Failed wrapping CAMetalLayer drawable texture");
                     [drawable release];
@@ -1450,7 +1420,7 @@ pl_tex pl_metal_wrap_tex(pl_metal metal, void *mtl_texture)
                "MTLPixelFormat %lu", (unsigned long) pf);
         return NULL;
     }
-    return create_imported_tex(gpu, mtex, fmt, PL_DEBUG_TAG);
+    return mtl_tex_wrap_external(gpu, mtl_texture, fmt, PL_DEBUG_TAG);
 }
 
 pl_swapchain pl_metal_create_swapchain(pl_metal metal,
