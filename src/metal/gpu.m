@@ -248,8 +248,13 @@ bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
         p->pending_work = false;
         if (wait)
             [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusError)
+        if (cb.status == MTLCommandBufferStatusError) {
+            NSError *err = cb.error;
+            pl_err(p->log, "Metal command buffer failed: %s",
+                   err.localizedDescription ?
+                   err.localizedDescription.UTF8String : "unknown error");
             mtl_mark_failed(p);
+        }
 
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) p->queue;
         id<MTLCommandBuffer> next = queue ? [queue commandBuffer] : nil;
@@ -819,9 +824,16 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
         gpu->glsl.version = 450;
         gpu->glsl.vulkan = true;
         gpu->glsl.compute = true;
-        gpu->glsl.max_group_threads = 1024;
-        gpu->glsl.max_group_size[0] = 1024;
-        gpu->glsl.max_group_size[1] = 1024;
+        // Metal does not guarantee that a compute shader can run with the
+        // device's maximum threadgroup size: each MTLComputePipelineState
+        // exposes its own maxTotalThreadsPerThreadgroup, which can be lower
+        // for register-heavy kernels (e.g. ewa_lanczos4sharpest reports 832
+        // on Apple M1). Advertise a workgroup size that fits typical
+        // per-pipeline limits, and validate every compiled compute pipeline
+        // against maxTotalThreadsPerThreadgroup at pass creation time.
+        gpu->glsl.max_group_threads = 512;
+        gpu->glsl.max_group_size[0] = 512;
+        gpu->glsl.max_group_size[1] = 512;
         gpu->glsl.max_group_size[2] = 64;
         NSUInteger tg_mem = dev.maxThreadgroupMemoryLength;
         gpu->glsl.max_shmem_size = tg_mem ? (size_t) tg_mem : (32u << 10);
