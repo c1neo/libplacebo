@@ -201,6 +201,12 @@ struct pl_render_params {
     // is disabled.
     const struct pl_peak_detect_params *peak_detect_params;
 
+    // If true, this render pass will not alter, reset, or consume the
+    // renderer's peak detection state, nor use detected HDR metadata for color
+    // mapping. Intended for auxiliary passes sharing a renderer with the main
+    // pass. Defaults to false.
+    bool preserve_peak_state;
+
     // Configures the settings used to tone map from HDR to SDR, or from higher
     // gamut to standard gamut content. If NULL, defaults to
     // `&pl_color_map_default_params`.

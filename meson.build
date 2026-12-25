@@ -12,6 +12,7 @@ project('libplacebo', ['c', 'cpp'],
     7,
     # API version
     {
+      '422': 'add pl_render_params.preserve_peak_state',
       '421': 'add pl_swapchain_present_info, pl_swapchain_get_present_info, pl_metal_swapchain_params.present_feedback, pl_metal_display_info, pl_metal_display_support, pl_metal_probe_display and pl_metal_swapchain_params.display_info',
       '420': 'add pl_frame_interp_params.bicubic',
       '419': 'add pl_frame_interp_fast_params',
