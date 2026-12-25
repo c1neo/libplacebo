@@ -25,6 +25,7 @@
 #import <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "gpu.h"
@@ -32,12 +33,17 @@
 static const struct pl_gpu_fns pl_fns_metal;
 
 static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
-                                     id<MTLCommandBuffer> cb);
+                                     id<MTLCommandBuffer> cb,
+                                     bool simulated_error);
 static void mtl_timers_discard_pending(struct pl_gpu_metal *p);
 static void mtl_wait_pending_timers(struct pl_gpu_metal *p);
 static void mtl_callback_commit_pending(struct pl_gpu_metal *p,
                                         id<MTLCommandBuffer> cb);
+static void mtl_callbacks_discard_pending(struct pl_gpu_metal *p);
 static void mtl_drain_callbacks_impl(pl_gpu gpu, bool force);
+static bool mtl_process_cb_errors(struct pl_gpu_metal *p);
+
+static void mtl_record_failed_gen(struct pl_gpu_metal *p, uint64_t gen);
 
 // ---- refcounted shared failure flag --------------------------------------
 
@@ -72,6 +78,253 @@ void mtl_mark_failed(struct pl_gpu_metal *p)
     p->is_failed = true;
     if (p->cb_failed)
         atomic_store_explicit(&p->cb_failed->failed, 1, memory_order_release);
+}
+
+// ---- per-command-buffer completion state ---------------------------------
+//
+// Completion handlers run on Metal's threads and may outlive the gpu, so each
+// committed command buffer owns a refcounted state object. The render thread
+// polls these states and distinguishes recoverable command-buffer errors from
+// unrecoverable device errors.
+
+struct mtl_cb_state {
+    _Atomic int refs;
+    uint64_t gen;
+    _Atomic int completed; // handler finished successfully
+    _Atomic int completed_deferred; // test seam: success not yet published
+    _Atomic int error;     // handler observed (or fault injection simulated) error
+    _Atomic int error_deferred; // test seam: error recorded but not yet published
+    _Atomic int fatal;     // error is unrecoverable for this device/queue
+    char error_desc[256];
+};
+
+static struct mtl_cb_state *mtl_cb_state_create(uint64_t gen)
+{
+    struct mtl_cb_state *st = pl_zalloc(NULL, sizeof(*st));
+    atomic_init(&st->refs, 1);
+    st->gen = gen;
+    atomic_init(&st->completed, 0);
+    atomic_init(&st->completed_deferred, 0);
+    atomic_init(&st->error, 0);
+    atomic_init(&st->error_deferred, 0);
+    atomic_init(&st->fatal, 0);
+    return st;
+}
+
+static void mtl_cb_state_retain(struct mtl_cb_state *st)
+{
+    atomic_fetch_add_explicit(&st->refs, 1, memory_order_relaxed);
+}
+
+static void mtl_cb_state_release(struct mtl_cb_state *st)
+{
+    if (!st)
+        return;
+    if (atomic_fetch_sub_explicit(&st->refs, 1, memory_order_acq_rel) == 1)
+        pl_free(st);
+}
+
+static void mtl_cb_state_add(struct pl_gpu_metal *p, struct mtl_cb_state *st)
+{
+    if (p->num_cb_states == p->cap_cb_states) {
+        size_t newcap = p->cap_cb_states ? p->cap_cb_states * 2 : 8;
+        p->cb_states = pl_realloc(NULL, p->cb_states,
+                                  newcap * sizeof(*p->cb_states));
+        p->cap_cb_states = newcap;
+    }
+    p->cb_states[p->num_cb_states++] = st;
+}
+
+static void mtl_cb_state_remove_at(struct pl_gpu_metal *p, size_t idx)
+{
+    struct mtl_cb_state *st = p->cb_states[idx];
+    memmove(&p->cb_states[idx], &p->cb_states[idx + 1],
+            (p->num_cb_states - idx - 1) * sizeof(*p->cb_states));
+    p->num_cb_states--;
+    mtl_cb_state_release(st);
+}
+
+static void mtl_cb_state_remove(struct pl_gpu_metal *p, struct mtl_cb_state *st)
+{
+    for (size_t i = 0; i < p->num_cb_states; i++) {
+        if (p->cb_states[i] == st) {
+            mtl_cb_state_remove_at(p, i);
+            return;
+        }
+    }
+}
+
+bool metal_gen_failed(const struct pl_gpu_metal *p, uint64_t gen)
+{
+    if (gen == MTL_FAILED_GEN)
+        return true;
+    if (!gen)
+        return false;
+    if (gen == p->last_committed_gen && p->last_committed_failed)
+        return true;
+    for (unsigned i = 0; i < p->num_failed_gens; i++) {
+        if (p->failed_gens[i] == gen)
+            return true;
+    }
+    return false;
+}
+
+static bool mtl_gen_tracked(const struct pl_gpu_metal *p, uint64_t gen)
+{
+    for (size_t i = 0; i < p->num_cb_states; i++) {
+        if (p->cb_states[i]->gen == gen)
+            return true;
+    }
+    return false;
+}
+
+static void mtl_ring_failed_gen(struct pl_gpu_metal *p, uint64_t gen)
+{
+    if (!gen || gen == MTL_FAILED_GEN)
+        return;
+    bool present = false;
+    for (unsigned i = 0; i < p->num_failed_gens; i++) {
+        if (p->failed_gens[i] == gen) {
+            present = true;
+            break;
+        }
+    }
+    if (!present) {
+        p->failed_gens[p->failed_gen_head] = gen;
+        p->failed_gen_head = (p->failed_gen_head + 1) % MTL_FAILED_GEN_RING;
+        if (p->num_failed_gens < MTL_FAILED_GEN_RING)
+            p->num_failed_gens++;
+    }
+}
+
+// A committed generation failed. Any resource whose latest touch or latest
+// committed touch is that generation is terminally invalid.
+static void mtl_record_failed_gen(struct pl_gpu_metal *p, uint64_t gen)
+{
+    if (!gen || gen == MTL_FAILED_GEN)
+        return;
+    for (struct pl_buf_metal *bp = p->bufs_head; bp; bp = bp->next) {
+        if (bp->last_gen == gen) {
+            bp->last_gen = MTL_FAILED_GEN;
+            bp->committed_gen = MTL_FAILED_GEN;
+        } else if (bp->committed_gen == gen) {
+            if (bp->last_gen > p->last_committed_gen) {
+                // Newer touch is still uncommitted (and will be discarded).
+                bp->last_gen = MTL_FAILED_GEN;
+                bp->committed_gen = MTL_FAILED_GEN;
+            } else {
+                // last_gen is a newer committed generation; drop stale
+                // committed_gen instead of over-poisoning the resource.
+                bp->committed_gen = bp->last_gen;
+            }
+        }
+    }
+    for (struct pl_tex_metal *tp = p->texs_head; tp; tp = tp->next) {
+        if (tp->last_gen == gen) {
+            tp->last_gen = MTL_FAILED_GEN;
+            tp->committed_gen = MTL_FAILED_GEN;
+        } else if (tp->committed_gen == gen) {
+            if (tp->last_gen > p->last_committed_gen) {
+                tp->last_gen = MTL_FAILED_GEN;
+                tp->committed_gen = MTL_FAILED_GEN;
+            } else {
+                tp->committed_gen = tp->last_gen;
+            }
+        }
+    }
+    mtl_ring_failed_gen(p, gen);
+    if (gen == p->last_committed_gen)
+        p->last_committed_failed = true;
+}
+
+// An uncommitted pending generation was discarded. Resources touched by it
+// may still be referenced by an older committed in-flight generation; restore
+// that committed stamp instead of marking them terminally failed. Only when no
+// older committed touch exists does the resource become terminal.
+static void mtl_discard_pending_gen(struct pl_gpu_metal *p, uint64_t gen)
+{
+    if (!gen || gen == MTL_FAILED_GEN)
+        return;
+    for (struct pl_buf_metal *bp = p->bufs_head; bp; bp = bp->next) {
+        if (bp->last_gen != gen)
+            continue;
+        if (bp->committed_gen && bp->committed_gen != MTL_FAILED_GEN) {
+            bp->last_gen = bp->committed_gen;
+            bp->committed_gen = bp->last_gen;
+        } else {
+            bp->last_gen = MTL_FAILED_GEN;
+            bp->committed_gen = MTL_FAILED_GEN;
+        }
+    }
+    for (struct pl_tex_metal *tp = p->texs_head; tp; tp = tp->next) {
+        if (tp->last_gen != gen)
+            continue;
+        if (tp->committed_gen && tp->committed_gen != MTL_FAILED_GEN) {
+            tp->last_gen = tp->committed_gen;
+            tp->committed_gen = tp->last_gen;
+        } else {
+            tp->last_gen = MTL_FAILED_GEN;
+            tp->committed_gen = MTL_FAILED_GEN;
+        }
+    }
+    mtl_ring_failed_gen(p, gen);
+}
+
+static bool mtl_cb_error_is_fatal(NSError *err)
+{
+    if (!err || ![err.domain isEqualToString:MTLCommandBufferErrorDomain])
+        return false;
+    switch (err.code) {
+    case MTLCommandBufferErrorAccessRevoked:
+    case MTLCommandBufferErrorNotPermitted:
+    case 11: // MTLCommandBufferErrorDeviceRemoved (deprecated symbol)
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void mtl_cb_state_attach(id<MTLCommandBuffer> cb,
+                                struct mtl_cb_state *st,
+                                bool simulated_error,
+                                bool simulated_fatal,
+                                bool simulated_deferred,
+                                bool simulated_deferred_success)
+{
+    mtl_cb_state_retain(st);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
+        @autoreleasepool {
+            bool failed = simulated_error ||
+                          c.status == MTLCommandBufferStatusError;
+            if (failed) {
+                NSError *err = c.error;
+                bool fatal = simulated_fatal || mtl_cb_error_is_fatal(err);
+                const char *desc = simulated_error
+                    ? "injected command-buffer error"
+                    : (err.localizedDescription
+                       ? err.localizedDescription.UTF8String
+                       : "unknown error");
+                snprintf(st->error_desc, sizeof(st->error_desc), "%s",
+                         desc ? desc : "unknown error");
+                atomic_store_explicit(&st->fatal, fatal ? 1 : 0,
+                                      memory_order_relaxed);
+                if (simulated_deferred) {
+                    atomic_store_explicit(&st->error_deferred, 1,
+                                          memory_order_release);
+                } else {
+                    atomic_store_explicit(&st->error, 1,
+                                          memory_order_release);
+                }
+            } else if (simulated_deferred_success) {
+                atomic_store_explicit(&st->completed_deferred, 1,
+                                      memory_order_release);
+            } else {
+                atomic_store_explicit(&st->completed, 1,
+                                      memory_order_release);
+            }
+            mtl_cb_state_release(st);
+        }
+    }];
 }
 
 // ---- deferred asynchronous callbacks -------------------------------------
@@ -143,6 +396,17 @@ void mtl_callback_add(pl_gpu gpu, void (*callback)(void *), void *priv)
     p->cb_callbacks[p->num_cb_callbacks++] = t;
 }
 
+static void mtl_callbacks_discard_pending(struct pl_gpu_metal *p)
+{
+    // Tasks queued for an uncommitted command buffer have no completion
+    // handler. Mark them ready so the normal drain releases their references
+    // and invokes the callbacks as cleanup (the host data is no longer used).
+    for (size_t i = 0; i < p->num_cb_callbacks; i++)
+        atomic_store_explicit(&p->cb_callbacks[i]->ready, 1,
+                              memory_order_release);
+    p->num_cb_callbacks = 0;
+}
+
 static void mtl_callback_commit_pending(struct pl_gpu_metal *p,
                                         id<MTLCommandBuffer> cb)
 {
@@ -170,11 +434,30 @@ static void mtl_callback_commit_pending(struct pl_gpu_metal *p,
     }];
 }
 
+static void mtl_callbacks_fail_gen(struct pl_gpu_metal *p, uint64_t gen)
+{
+    // A failed submission is complete (with error) once observed; mark its
+    // callbacks ready so drain can release their host resources promptly
+    // instead of waiting for an event that will never signal. The completion
+    // handler's batch ref keeps the task alive until it runs.
+    for (struct mtl_callback_task *t = p->callbacks_head; t; t = t->next) {
+        if (t->gen == gen)
+            atomic_store_explicit(&t->ready, 1, memory_order_release);
+    }
+}
+
 static bool mtl_callback_task_ready(struct pl_gpu_metal *p,
                                     struct mtl_callback_task *t)
 {
     if (atomic_load_explicit(&t->ready, memory_order_acquire))
         return true;
+    // Never infer readiness for a failed/discarded generation from the shared
+    // event, or for a generation whose completion handler has not reported
+    // success/error yet: a later successful generation may advance the event.
+    if (metal_gen_failed(p, t->gen))
+        return false;
+    if (mtl_gen_tracked(p, t->gen))
+        return false;
     if (p->sync_event) {
         id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
         if (ev.signaledValue >= t->gen)
@@ -204,57 +487,107 @@ static void mtl_drain_callbacks_impl(pl_gpu gpu, bool force)
 
 void mtl_drain_callbacks(pl_gpu gpu)
 {
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_process_cb_errors(p);
     mtl_drain_callbacks_impl(gpu, false);
 }
 
 // ---- command buffer / generation synchronization -------------------------
 
+static void mtl_report_cb_error(struct pl_gpu_metal *p, uint64_t gen,
+                                bool fatal, const char *desc)
+{
+    pl_err(p->log, "Metal command buffer failed (generation %llu): %s",
+           (unsigned long long) gen, desc ? desc : "unknown error");
+    mtl_record_failed_gen(p, gen);
+    mtl_callbacks_fail_gen(p, gen);
+    if (fatal) {
+        pl_err(p->log, "Metal: unrecoverable command-buffer/device failure");
+        mtl_mark_failed(p);
+    } else {
+        pl_warn(p->log, "Metal: command-buffer failure is recoverable");
+    }
+}
+
 bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
 {
+    bool had_error = mtl_process_cb_errors(p);
+    if (metal_is_failed(p))
+        return false;
     if (!p->pending_cb)
-        return true;
+        return false;
+    if (had_error)
+        return false;
     if (!p->pending_work) {
-        if (wait && p->current_gen > 1)
-            return metal_wait_gen(p, p->current_gen - 1, UINT64_MAX);
+        if (wait && p->last_committed_gen)
+            return metal_wait_gen(p, p->last_committed_gen, UINT64_MAX);
         return true;
     }
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) p->pending_cb;
         id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>) p->sync_event;
+        uint64_t gen = p->current_gen;
 
-        // Signal the sync event with this CB's generation before committing.
-        if (event)
-            [cb encodeSignalEvent:event value:p->current_gen];
-
-        // Completion handlers run on another thread and may outlive the gpu,
-        // so they only touch the refcounted, atomically accessed failed flag.
-        struct mtl_failed_flag *flag = p->cb_failed;
-        if (flag) {
-            mtl_failed_retain(flag);
-            [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
-                if (c.status == MTLCommandBufferStatusError)
-                    atomic_store_explicit(&flag->failed, 1, memory_order_release);
-                mtl_failed_release(flag);
-            }];
+        bool inject_error = p->test_fail_cmd_buffers > 0;
+        bool inject_fatal = false;
+        bool inject_deferred = false;
+        if (inject_error) {
+            p->test_fail_cmd_buffers--;
+            inject_fatal = p->test_fail_device;
+            inject_deferred = p->test_hold_cb_error;
+            p->test_fail_device = false;
+            p->test_hold_cb_error = false;
         }
+        bool inject_deferred_success = p->test_hold_cb_success;
+        p->test_hold_cb_success = false;
+
+        // Attach completion state before committing. On injected errors we
+        // intentionally skip signaling the event, matching a real command
+        // buffer failure where the encoded signal never executes.
+        struct mtl_cb_state *st = mtl_cb_state_create(gen);
+        mtl_cb_state_add(p, st);
+        if (event && !inject_error)
+            [cb encodeSignalEvent:event value:gen];
+        mtl_cb_state_attach(cb, st, inject_error, inject_fatal,
+                            inject_deferred, inject_deferred_success);
 
         // Timers registered against this batch are sampled once the command
         // buffer finishes. The handler owns references to the timer objects,
         // so destroying a timer before completion cannot cause a UAF.
-        mtl_timer_commit_pending(p, cb);
+        mtl_timer_commit_pending(p, cb, inject_error);
         mtl_callback_commit_pending(p, cb);
 
         [cb commit];
         p->pending_work = false;
-        if (wait)
+        p->last_committed_gen = gen;
+        p->last_committed_failed = false;
+        bool failed = false;
+        if (wait) {
             [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusError) {
-            NSError *err = cb.error;
-            pl_err(p->log, "Metal command buffer failed: %s",
-                   err.localizedDescription ?
-                   err.localizedDescription.UTF8String : "unknown error");
-            mtl_mark_failed(p);
+            failed = inject_error ||
+                     cb.status == MTLCommandBufferStatusError;
+            if (failed) {
+                bool fatal = inject_fatal ||
+                    (cb.status == MTLCommandBufferStatusError &&
+                     mtl_cb_error_is_fatal(cb.error));
+                NSError *err = cb.error;
+                const char *desc = inject_error
+                    ? "injected command-buffer error"
+                    : (err.localizedDescription
+                       ? err.localizedDescription.UTF8String
+                       : "unknown error");
+                mtl_report_cb_error(p, gen, fatal, desc);
+            }
+            // The synchronous wait already observed completion; drop our
+            // reference so asynchronous reconciliation won't report it again.
+            mtl_cb_state_remove(p, st);
+        }
+
+        if (metal_is_failed(p)) {
+            [cb release];
+            p->pending_cb = NULL;
+            return false;
         }
 
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) p->queue;
@@ -271,46 +604,107 @@ bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
         p->pending_cb = (__bridge void *) next;
         p->current_gen++;
         mtl_stage_pool_generation_advanced(p);
+        if (failed) {
+            pl_warn(p->log, "Metal: recovered with fresh command buffer "
+                    "(generation %llu)",
+                    (unsigned long long) p->current_gen);
+            return false;
+        }
         return true;
+    }
+}
+
+static uint64_t mtl_wait_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static enum mtl_wait_result mtl_wait_done(struct pl_gpu_metal *p)
+{
+    mtl_upload_memory_trim(p, false);
+    return MTL_WAIT_DONE;
+}
+
+enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
+                                       uint64_t timeout)
+{
+    if (gen == 0)
+        return MTL_WAIT_DONE;
+    if (gen == MTL_FAILED_GEN)
+        return MTL_WAIT_FAILED;
+    if (!p->sync_event)
+        return MTL_WAIT_FAILED;
+
+    id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>) p->sync_event;
+    if (metal_gen_failed(p, gen) || metal_is_failed(p))
+        return MTL_WAIT_FAILED;
+
+    if (p->test_wait_cb) {
+        void (*cb)(struct pl_gpu_metal *, void *) = p->test_wait_cb;
+        void *priv = p->test_wait_priv;
+        p->test_wait_cb = NULL;
+        p->test_wait_priv = NULL;
+        cb(p, priv);
+    }
+
+    // Reconcile any asynchronous completion errors before trusting the event.
+    mtl_process_cb_errors(p);
+    if (metal_gen_failed(p, gen) || metal_is_failed(p))
+        return MTL_WAIT_FAILED;
+    if (event.signaledValue >= gen && !mtl_gen_tracked(p, gen))
+        return mtl_wait_done(p);
+
+    if (gen >= p->current_gen && p->pending_work) {
+        metal_advance_cmd_buffer(p, false);
+        if (metal_gen_failed(p, gen) || metal_is_failed(p))
+            return MTL_WAIT_FAILED;
+        if (event.signaledValue >= gen && !mtl_gen_tracked(p, gen))
+            return mtl_wait_done(p);
+    }
+
+    // Command buffers that fail never reach their signal, and a later
+    // successful generation may advance the event past an earlier failed one.
+    // Never trust the event alone while a completion state is still pending;
+    // poll completion errors/success and wait in slices.
+    uint64_t start = timeout == UINT64_MAX ? 0 : mtl_wait_now_ns();
+    for (;;) {
+        mtl_process_cb_errors(p);
+        if (metal_gen_failed(p, gen) || metal_is_failed(p))
+            return MTL_WAIT_FAILED;
+        bool tracked = mtl_gen_tracked(p, gen);
+        if (event.signaledValue >= gen && !tracked)
+            return mtl_wait_done(p);
+        if (timeout == 0)
+            return MTL_WAIT_TIMEOUT;
+        uint64_t remaining = timeout;
+        if (timeout != UINT64_MAX) {
+            uint64_t elapsed = mtl_wait_now_ns() - start;
+            if (elapsed >= timeout)
+                return MTL_WAIT_TIMEOUT;
+            remaining = timeout - elapsed;
+        }
+        if (event.signaledValue < gen) {
+            uint64_t slice_ns = remaining == UINT64_MAX
+                ? 100000000ull : PL_MIN(remaining, 100000000ull);
+            uint32_t slice_ms = (uint32_t) ((slice_ns + 999999) / 1000000);
+            [event waitUntilSignaledValue:gen timeoutMS:PL_MAX(slice_ms, 1u)];
+        } else {
+            // Event already advanced, but the completion handler for this
+            // generation has not published success/error yet.
+            usleep(50);
+        }
     }
 }
 
 bool metal_wait_gen(struct pl_gpu_metal *p, uint64_t gen, uint64_t timeout)
 {
-    if (gen == 0)
-        return true;
-    if (!p->sync_event)
-        return false;
-
-    id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>) p->sync_event;
-    if (event.signaledValue >= gen) {
-        mtl_upload_memory_trim(p, false);
-        return true;
-    }
-
-    if (gen >= p->current_gen && p->pending_work)
-        metal_advance_cmd_buffer(p, false);
-
-    // A failed command buffer never reaches its signal, so wait in slices and
-    // give up once a failure has been recorded.
-    uint64_t left = timeout == UINT64_MAX ? UINT64_MAX
-                    : timeout / 1000000ULL + (timeout % 1000000ULL != 0);
-    while (left > 0 && event.signaledValue < gen && !metal_is_failed(p)) {
-        uint64_t slice = PL_MIN(left, (uint64_t) 100);
-        [event waitUntilSignaledValue:gen timeoutMS:slice];
-        if (left != UINT64_MAX)
-            left -= slice;
-    }
-
-    if (event.signaledValue < gen && metal_is_failed(p)) {
-        if (timeout != 0)
-            pl_err(p->log, "Metal command buffer failed, abandoning wait");
-        return false;
-    }
-    bool done = event.signaledValue >= gen;
-    if (done)
-        mtl_upload_memory_trim(p, false);
-    return done;
+    enum mtl_wait_result r = metal_wait_gen_ex(p, gen, timeout);
+    if (r == MTL_WAIT_FAILED && timeout != 0)
+        pl_err(p->log, "Metal command buffer failed, abandoning wait "
+               "(generation %llu)", (unsigned long long) gen);
+    return r == MTL_WAIT_DONE;
 }
 
 // ---- streaming buffers (inline vertex/index data) ------------------------
@@ -667,11 +1061,12 @@ void mtl_gpu_destroy(pl_gpu gpu)
     // so deferred callbacks can safely release GPU-backed resources. Callbacks
     // are drained while the gpu object is still fully valid: they may destroy
     // pl_buf/pl_tex wrappers that re-enter this gpu.
+    mtl_process_cb_errors(p);
     if (p->queue) {
         if (p->pending_cb && p->pending_work)
             metal_advance_cmd_buffer(p, true);
-        else if (p->current_gen > 1)
-            metal_wait_gen(p, p->current_gen - 1, UINT64_MAX);
+        if (!metal_is_failed(p))
+            mtl_wait_all_committed(p);
     }
     mtl_wait_pending_timers(p);
     mtl_drain_callbacks_impl(gpu, true);
@@ -680,6 +1075,15 @@ void mtl_gpu_destroy(pl_gpu gpu)
     // Acquired wrappers stay alive until release(), which then frees them
     // without touching the gpu.
     mtl_tex_caches_gpu_destroy(p);
+
+    // Detach any remaining live resource wrappers so wrappers that outlive
+    // the gpu (e.g. pinned external-texture cache entries) can free safely.
+    for (struct pl_tex_metal *tp = p->texs_head; tp; tp = tp->next)
+        tp->owner = NULL;
+    p->texs_head = NULL;
+    for (struct pl_buf_metal *bp = p->bufs_head; bp; bp = bp->next)
+        bp->owner = NULL;
+    p->bufs_head = NULL;
 
     for (int s = 0; s < PL_TEX_SAMPLE_MODE_COUNT; s++) {
         for (int a = 0; a < PL_TEX_ADDRESS_MODE_COUNT; a++) {
@@ -717,6 +1121,13 @@ void mtl_gpu_destroy(pl_gpu gpu)
 
     if (p->timer_counter_set)
         [(__bridge id<MTLCounterSet>) p->timer_counter_set release];
+
+    for (size_t i = 0; i < p->num_cb_states; i++)
+        mtl_cb_state_release(p->cb_states[i]);
+    pl_free(p->cb_states);
+    p->cb_states = NULL;
+    p->num_cb_states = p->cap_cb_states = 0;
+
     if (p->pending_cb)
         [(__bridge id<MTLCommandBuffer>) p->pending_cb release];
     if (p->sync_event)
@@ -734,17 +1145,20 @@ void mtl_gpu_destroy(pl_gpu gpu)
 bool mtl_gpu_is_failed(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
+    // Recoverable command-buffer errors are reconciled into a fresh command
+    // buffer; only unrecoverable/device failures report a failed GPU.
+    mtl_process_cb_errors(p);
     return metal_is_failed(p);
 }
 
 void mtl_gpu_finish(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
-    if (p->pending_cb && p->pending_work) {
+    mtl_process_cb_errors(p);
+    if (p->pending_cb && p->pending_work)
         metal_advance_cmd_buffer(p, true);
-    } else if (p->current_gen > 1) {
-        metal_wait_gen(p, p->current_gen - 1, UINT64_MAX);
-    }
+    if (!metal_is_failed(p))
+        mtl_wait_all_committed(p);
     // Metal completion handlers may run asynchronously shortly after the
     // command buffer finishes. pl_gpu_finish() guarantees pending timer
     // results are available, so wait for our timer handler(s) to publish.
@@ -775,6 +1189,16 @@ void mtl_gpu_flush(pl_gpu gpu)
     // Completed generations can release any over-budget temporary upload
     // memory now; current/in-flight generations are left untouched.
     mtl_upload_memory_trim(p, false);
+}
+
+bool mtl_gpu_recover(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_process_cb_errors(p);
+    if (metal_is_failed(p))
+        return false;
+    mtl_wait_all_committed(p);
+    return !metal_is_failed(p);
 }
 
 // ---- GPU timers ----------------------------------------------------------
@@ -947,7 +1371,8 @@ static uint64_t mtl_timer_whole_buffer_ns(id<MTLCommandBuffer> c)
 }
 
 static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
-                                     id<MTLCommandBuffer> cb)
+                                     id<MTLCommandBuffer> cb,
+                                     bool simulated_error)
 {
     size_t count = p->num_pending_timers;
     size_t num_segments = p->num_timer_segments;
@@ -979,7 +1404,8 @@ static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
     [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
         @autoreleasepool {
             uint64_t whole_ns = mtl_timer_whole_buffer_ns(c);
-            bool failed = c.status == MTLCommandBufferStatusError;
+            bool failed = simulated_error ||
+                          c.status == MTLCommandBufferStatusError;
 
             NSData **resolved = NULL;
             if (!failed && batch->count && batch->num_segments) {
@@ -1031,13 +1457,14 @@ static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
                         sample = delta ? delta : 1;
                     }
                 }
-                if (!sample)
-                    sample = whole_ns; // fallback/unresolved sample
-                mtl_timer_publish(e->timer, sample);
+                if (!failed) {
+                    if (!sample)
+                        sample = whole_ns; // fallback/unresolved sample
+                    mtl_timer_publish(e->timer, sample);
+                }
                 mtl_timer_release(e->timer);
             }
-            pl_free(resolved);
-        }
+            pl_free(resolved);        }
 
         mtl_timer_return_segments(p, batch->segments, batch->num_segments);
         pl_free(batch->segments);
@@ -1337,6 +1764,109 @@ void mtl_timer_op_sample_blit(const struct mtl_timer_op *op,
                     withBarrier:(end ? YES : NO)];
 }
 
+// Discard the uncommitted pending command buffer and create a fresh one.
+// Called after a recoverable command-buffer error: work encoded after the
+// failed submission may depend on its results, so it must not be committed as
+// if the failed batch had succeeded. Its generation is invalidated so waits
+// and callbacks cannot mistake a later generation's signal for completion.
+static void mtl_recover_pending_cb(struct pl_gpu_metal *p)
+{
+    uint64_t dropped_gen = p->current_gen;
+    mtl_discard_pending_gen(p, dropped_gen);
+
+    mtl_timers_discard_pending(p);
+    mtl_callbacks_discard_pending(p);
+
+    if (p->pending_cb) {
+        [(__bridge id<MTLCommandBuffer>) p->pending_cb release];
+        p->pending_cb = NULL;
+    }
+    p->pending_work = false;
+
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) p->queue;
+    id<MTLCommandBuffer> next = queue ? [queue commandBuffer] : nil;
+    if (!next) {
+        pl_err(p->log, "Metal: failed creating recovery command buffer");
+        mtl_mark_failed(p);
+        return;
+    }
+    [next retain];
+    p->pending_cb = (__bridge void *) next;
+    p->current_gen++;
+    pl_warn(p->log, "Metal: recovered with fresh command buffer "
+            "(generation %llu, discarded generation %llu)",
+            (unsigned long long) p->current_gen,
+            (unsigned long long) dropped_gen);
+}
+
+// Inspect command-buffer completion states recorded by Metal's handlers.
+// Removes completed/errored entries, records failed generations, and performs
+// command-buffer-level recovery for recoverable errors.
+static bool mtl_process_cb_errors(struct pl_gpu_metal *p)
+{
+    bool had_error = false;
+    bool need_recover = false;
+
+    for (size_t i = 0; i < p->num_cb_states; ) {
+        struct mtl_cb_state *st = p->cb_states[i];
+        bool err = atomic_load_explicit(&st->error, memory_order_acquire);
+        if (err) {
+            bool fatal = atomic_load_explicit(&st->fatal,
+                                              memory_order_relaxed);
+            mtl_report_cb_error(p, st->gen, fatal,
+                                st->error_desc[0] ? st->error_desc
+                                                  : "unknown error");
+            mtl_cb_state_remove_at(p, i);
+            had_error = true;
+            if (!fatal)
+                need_recover = true;
+            continue;
+        }
+        // Only prune successes based on the completion handler itself (not
+        // the event value), so a late error report is never mistaken for a
+        // successful completion due to a later generation's signal.
+        bool done = atomic_load_explicit(&st->completed,
+                                         memory_order_acquire);
+        if (done) {
+            mtl_cb_state_remove_at(p, i);
+            continue;
+        }
+        i++;
+    }
+
+    if (need_recover && !metal_is_failed(p))
+        mtl_recover_pending_cb(p);
+    return had_error;
+}
+
+// Wait until every committed command buffer's completion handler has
+// published success/error and the latest committed event has signaled. A
+// later successful generation advancing the event must not mask an earlier
+// failed generation whose handler has not run yet.
+void mtl_wait_all_committed(struct pl_gpu_metal *p)
+{
+    while (!metal_is_failed(p)) {
+        mtl_process_cb_errors(p);
+        if (metal_is_failed(p))
+            break;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+        bool event_done = !p->last_committed_gen ||
+                          p->last_committed_failed ||
+                          (ev && ev.signaledValue >= p->last_committed_gen);
+        if (p->num_cb_states == 0 && event_done)
+            break;
+        if (p->last_committed_gen && !p->last_committed_failed) {
+            enum mtl_wait_result r = metal_wait_gen_ex(p,
+                p->last_committed_gen, 1000000);
+            if (r == MTL_WAIT_DONE && p->num_cb_states > 0)
+                usleep(50);
+        } else {
+            usleep(50);
+        }
+    }
+    mtl_process_cb_errors(p);
+}
+
 static pl_timer mtl_timer_create(pl_gpu gpu)
 {
     (void) gpu;
@@ -1370,6 +1900,84 @@ static uint64_t mtl_timer_query(pl_gpu gpu, pl_timer t)
     return sample;
 }
 
+void mtl_test_inject_cb_error(struct pl_gpu_metal *p, int count)
+{
+    p->test_fail_cmd_buffers = count > 0 ? count : 1;
+}
+
+void mtl_test_inject_device_error(struct pl_gpu_metal *p)
+{
+    p->test_fail_cmd_buffers = 1;
+    p->test_fail_device = true;
+}
+
+void mtl_test_inject_deferred_cb_error(struct pl_gpu_metal *p)
+{
+    p->test_fail_cmd_buffers = 1;
+    p->test_hold_cb_error = true;
+}
+
+bool mtl_test_deferred_cb_error_ready(struct pl_gpu_metal *p)
+{
+    for (size_t i = 0; i < p->num_cb_states; i++) {
+        if (atomic_load_explicit(&p->cb_states[i]->error_deferred,
+                                 memory_order_acquire))
+            return true;
+    }
+    return false;
+}
+
+void mtl_test_publish_deferred_cb_error(struct pl_gpu_metal *p)
+{
+    for (size_t i = 0; i < p->num_cb_states; i++) {
+        struct mtl_cb_state *st = p->cb_states[i];
+        if (atomic_exchange_explicit(&st->error_deferred, 0,
+                                     memory_order_acq_rel))
+        {
+            atomic_store_explicit(&st->error, 1, memory_order_release);
+        }
+    }
+}
+
+void mtl_test_inject_deferred_cb_success(struct pl_gpu_metal *p)
+{
+    p->test_hold_cb_success = true;
+}
+
+bool mtl_test_deferred_cb_success_ready(struct pl_gpu_metal *p)
+{
+    for (size_t i = 0; i < p->num_cb_states; i++) {
+        if (atomic_load_explicit(&p->cb_states[i]->completed_deferred,
+                                 memory_order_acquire))
+            return true;
+    }
+    return false;
+}
+
+void mtl_test_publish_deferred_cb_success(struct pl_gpu_metal *p)
+{
+    for (size_t i = 0; i < p->num_cb_states; i++) {
+        struct mtl_cb_state *st = p->cb_states[i];
+        if (atomic_exchange_explicit(&st->completed_deferred, 0,
+                                     memory_order_acq_rel))
+        {
+            atomic_store_explicit(&st->completed, 1, memory_order_release);
+        }
+    }
+}
+
+void mtl_test_set_wait_hook(struct pl_gpu_metal *p,
+                            void (*cb)(struct pl_gpu_metal *, void *),
+                            void *priv)
+{
+    p->test_wait_cb = cb;
+    p->test_wait_priv = priv;
+}
+
+bool mtl_test_cb_error_is_fatal(void *ns_error)
+{
+    return mtl_cb_error_is_fatal((__bridge NSError *) ns_error);
+}
 // ---- vtable + creation ----------------------------------------------------
 
 static const struct pl_gpu_fns pl_fns_metal = {

@@ -15,6 +15,7 @@
 
 #include <pthread.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 #include "gpu_tests.h"
@@ -585,6 +586,15 @@ static void metal_fx_tests(pl_gpu gpu)
     REQUIRE(fabsf(g - 0.5f) < 0.1f);
     REQUIRE(fabsf(b - 0.5f) < 0.1f);
     REQUIRE(a > 0.9f);
+
+    // A failed generation touching src/dst must make MetalFX refuse to
+    // operate on those stale resources.
+    struct pl_gpu_metal *gp = PL_PRIV(gpu);
+    mtl_test_inject_cb_error(gp, 1);
+    REQUIRE(pl_metal_fx_upscale(fx, gpu, src, dst));
+    pl_gpu_flush(gpu);
+    REQUIRE(pl_metal_recover(pl_metal_get(gpu)));
+    REQUIRE(!pl_metal_fx_upscale(fx, gpu, src, dst));
 
     pl_tex_destroy(gpu, &out);
     pl_metal_fx_destroy(&fx);
@@ -3424,6 +3434,736 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
     printf("metal: external MTLTexture wrapper cache ok\n");
 }
 
+static void metal_error_classification_tests(void)
+{
+    @autoreleasepool {
+        NSError *err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                          code:MTLCommandBufferErrorAccessRevoked
+                                      userInfo:nil];
+        REQUIRE(mtl_test_cb_error_is_fatal((__bridge void *) err));
+        err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                 code:MTLCommandBufferErrorNotPermitted
+                             userInfo:nil];
+        REQUIRE(mtl_test_cb_error_is_fatal((__bridge void *) err));
+        err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                 code:11 // MTLCommandBufferErrorDeviceRemoved
+                             userInfo:nil];
+        REQUIRE(mtl_test_cb_error_is_fatal((__bridge void *) err));
+        err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                 code:MTLCommandBufferErrorPageFault
+                             userInfo:nil];
+        REQUIRE(!mtl_test_cb_error_is_fatal((__bridge void *) err));
+        err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                 code:MTLCommandBufferErrorTimeout
+                             userInfo:nil];
+        REQUIRE(!mtl_test_cb_error_is_fatal((__bridge void *) err));
+        err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                 code:MTLCommandBufferErrorOutOfMemory
+                             userInfo:nil];
+        REQUIRE(!mtl_test_cb_error_is_fatal((__bridge void *) err));
+        err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
+                                 code:MTLCommandBufferErrorInvalidResource
+                             userInfo:nil];
+        REQUIRE(!mtl_test_cb_error_is_fatal((__bridge void *) err));
+        err = [NSError errorWithDomain:@"other.domain"
+                                 code:MTLCommandBufferErrorAccessRevoked
+                             userInfo:nil];
+        REQUIRE(!mtl_test_cb_error_is_fatal((__bridge void *) err));
+        REQUIRE(!mtl_test_cb_error_is_fatal(NULL));
+    }
+    printf("metal: command-buffer NSError classification ok\n");
+}
+
+struct metal_hook_ctx {
+    bool called;
+    bool publish_error;
+    bool publish_success;
+};
+
+static void metal_publish_hook(struct pl_gpu_metal *p, void *priv)
+{
+    struct metal_hook_ctx *ctx = priv;
+    ctx->called = true;
+    if (ctx->publish_error)
+        mtl_test_publish_deferred_cb_error(p);
+    if (ctx->publish_success)
+        mtl_test_publish_deferred_cb_success(p);
+}
+
+struct metal_wait_gate {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    bool entered;
+    bool released;
+    bool write_done;
+    bool early;
+    bool missed;
+};
+
+static void metal_wait_gate_hook(struct pl_gpu_metal *p, void *priv)
+{
+    struct metal_wait_gate *gate = priv;
+    pthread_mutex_lock(&gate->lock);
+    gate->entered = true;
+    pthread_cond_broadcast(&gate->cond);
+    while (!gate->released)
+        pthread_cond_wait(&gate->cond, &gate->lock);
+    pthread_mutex_unlock(&gate->lock);
+    // Publish on the render thread; all GPU state mutations stay here.
+    mtl_test_publish_deferred_cb_success(p);
+}
+
+static void *metal_wait_release_thread(void *priv)
+{
+    struct metal_wait_gate *gate = priv;
+    pthread_mutex_lock(&gate->lock);
+    while (!gate->entered && !gate->write_done)
+        pthread_cond_wait(&gate->cond, &gate->lock);
+    if (!gate->entered) {
+        gate->missed = true;
+    } else {
+        if (gate->write_done)
+            gate->early = true;
+        gate->released = true;
+    }
+    pthread_cond_broadcast(&gate->cond);
+    pthread_mutex_unlock(&gate->lock);
+    return NULL;
+}
+
+static bool metal_wait_deferred_success(struct pl_gpu_metal *p)
+{
+    for (int i = 0; i < 100000; i++) {
+        if (mtl_test_deferred_cb_success_ready(p))
+            return true;
+        usleep(50);
+    }
+    return false;
+}
+
+static bool metal_wait_deferred_error(struct pl_gpu_metal *p)
+{
+    for (int i = 0; i < 100000; i++) {
+        if (mtl_test_deferred_cb_error_ready(p))
+            return true;
+        usleep(50);
+    }
+    return false;
+}
+
+static void metal_error_recovery_tests(pl_log log)
+{
+    enum { W = 8, H = 8 };
+    metal_error_classification_tests();
+
+    pl_metal m = pl_metal_create(log, NULL);
+    if (!m) {
+        printf("metal: no Metal device for error-recovery test - skipping\n");
+        return;
+    }
+    pl_gpu gpu = m->gpu;
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = rgba8,
+        .renderable = true, .host_readable = true,
+    ));
+    pl_tex tex_up = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = rgba8,
+        .host_writable = true,
+    ));
+    REQUIRE(tex && tex_up);
+    pl_pass pass = metal_simple_pass(gpu);
+    REQUIRE(pass);
+    pl_timer timer = pl_timer_create(gpu);
+    REQUIRE(timer);
+
+    uint8_t src[W * H * 4], out[W * H * 4];
+    for (int i = 0; i < (int) sizeof(src); i++)
+        src[i] = (uint8_t) (i * 11 + 5);
+    pl_buf srcbuf = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(src),
+        .host_writable = true,
+        .host_readable = true,
+    ));
+    pl_buf stale = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(src),
+        .host_writable = true,
+        .host_readable = true,
+    ));
+    REQUIRE(srcbuf && stale);
+    pl_buf_write(gpu, srcbuf, 0, src, sizeof(src));
+
+    static const float verts[6] = { -1, -1,  3, -1,  -1, 3 };
+    struct pl_pass_run_params rp = {
+        .pass = pass,
+        .target = tex,
+        .vertex_count = 3,
+        .vertex_data = verts,
+        .viewport = { 0, 0, W, H },
+        .scissors = { 0, 0, W, H },
+        .timer = timer,
+    };
+
+    // Asynchronous recoverable command-buffer failure: a render pass, a
+    // buffer-source upload (with deferred callback), and a buffer copy are
+    // committed together and the injected error is observed by
+    // pl_metal_recover().
+    struct metal_cb_ctx cb = { 0 };
+    mtl_test_inject_cb_error(p, 1);
+    pl_pass_run(gpu, &rp);
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = tex_up, .buf = srcbuf,
+        .callback = metal_cb_increment, .priv = &cb,
+    )));
+    pl_buf_copy(gpu, stale, 0, srcbuf, 0, sizeof(src));
+    pl_gpu_flush(gpu);
+    REQUIRE(cb.count == 0);
+
+    REQUIRE(pl_metal_recover(m));
+    REQUIRE(!pl_gpu_is_failed(gpu));
+    pl_gpu_finish(gpu);
+    // The failed command buffer's callback is still run for host-resource
+    // cleanup, and its timer does not publish a bogus sample.
+    REQUIRE(cb.count == 1);
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+
+    // Failed work is never reported as successful. Polling returns false
+    // (terminal failure is no longer "in use") for both zero and infinite
+    // timeouts, including after finish guarantees completion.
+    memset(out, 0, sizeof(out));
+    REQUIRE(!pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = out)));
+    REQUIRE(!pl_buf_read(gpu, stale, 0, out, sizeof(out)));
+    REQUIRE(!pl_tex_poll(gpu, tex, 0));
+    REQUIRE(!pl_tex_poll(gpu, tex, UINT64_MAX));
+    REQUIRE(!pl_buf_poll(gpu, stale, 0));
+    REQUIRE(!pl_buf_poll(gpu, stale, UINT64_MAX));
+    REQUIRE(!pl_buf_poll(gpu, srcbuf, 0));
+    REQUIRE(!pl_buf_poll(gpu, srcbuf, UINT64_MAX));
+
+    pl_pass_run(gpu, &rp);
+    memset(out, 0, sizeof(out));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = out)));
+    REQUIRE(abs((int) out[0] - 64) <= 2);
+    REQUIRE(abs((int) out[1] - 128) <= 2);
+    REQUIRE(abs((int) out[2] - 191) <= 2);
+    REQUIRE(out[3] == 255);
+    // The stale failed generation remains failed despite the event advance.
+    REQUIRE(!pl_buf_read(gpu, stale, 0, out, sizeof(out)));
+    REQUIRE(!pl_buf_poll(gpu, stale, 0));
+    // Host overwrite reinitializes a failed-generation buffer.
+    uint8_t fresh[W * H * 4];
+    for (int i = 0; i < (int) sizeof(fresh); i++)
+        fresh[i] = (uint8_t) (255 - i);
+    pl_buf_write(gpu, stale, 0, fresh, sizeof(fresh));
+    memset(out, 0, sizeof(out));
+    REQUIRE(pl_buf_read(gpu, stale, 0, out, sizeof(out)));
+    REQUIRE_MEMEQ(fresh, out, sizeof(fresh));
+    pl_gpu_finish(gpu);
+    REQUIRE(metal_wait_timer(gpu, timer) > 0);
+    REQUIRE(!pl_gpu_is_failed(gpu));
+    printf("metal: async command-buffer error recovery ok\n");
+
+    // Synchronous recoverable failure observed by pl_gpu_finish() (which
+    // commits and waits). The next command buffer must work normally.
+    mtl_test_inject_cb_error(p, 1);
+    pl_pass_run(gpu, &rp);
+    pl_gpu_finish(gpu);
+    REQUIRE(!pl_gpu_is_failed(gpu));
+    REQUIRE(pl_timer_query(gpu, timer) == 0);
+    REQUIRE(!pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = out)));
+
+    pl_pass_run(gpu, &rp);
+    memset(out, 0, sizeof(out));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = out)));
+    REQUIRE(abs((int) out[0] - 64) <= 2);
+    REQUIRE(abs((int) out[1] - 128) <= 2);
+    REQUIRE(abs((int) out[2] - 191) <= 2);
+    REQUIRE(out[3] == 255);
+    pl_gpu_finish(gpu);
+    REQUIRE(metal_wait_timer(gpu, timer) > 0);
+    REQUIRE(!pl_gpu_is_failed(gpu));
+    printf("metal: sync command-buffer error recovery ok\n");
+
+    // Event-ordering race: a later successful command buffer advances the
+    // shared event past a failed generation before its handler publishes the
+    // error. The tracked completion state must prevent false completion.
+    pl_tex tex_race = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = rgba8,
+        .renderable = true, .host_readable = true,
+    ));
+    pl_tex tex_later = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = rgba8,
+        .renderable = true, .host_readable = true,
+    ));
+    REQUIRE(tex_race && tex_later);
+    struct pl_pass_run_params rp_race = rp;
+    rp_race.target = tex_race;
+    rp_race.timer = NULL;
+    struct pl_pass_run_params rp_later = rp;
+    rp_later.target = tex_later;
+    rp_later.timer = NULL;
+
+    mtl_test_inject_deferred_cb_error(p);
+    pl_pass_run(gpu, &rp_race);
+    pl_gpu_flush(gpu);
+    REQUIRE(metal_wait_deferred_error(p));
+
+    pl_pass_run(gpu, &rp_later);
+    memset(out, 0, sizeof(out));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex_later, .ptr = out)));
+    REQUIRE(abs((int) out[0] - 64) <= 2);
+    // Shared event has advanced beyond the failed generation, but its error
+    // is still unpublished: polling must not report completion.
+    REQUIRE(pl_tex_poll(gpu, tex_race, 0));
+    REQUIRE(!pl_gpu_is_failed(gpu));
+
+    mtl_test_publish_deferred_cb_error(p);
+    REQUIRE(pl_metal_recover(m));
+    REQUIRE(!pl_gpu_is_failed(gpu));
+    REQUIRE(!pl_tex_poll(gpu, tex_race, 0));
+    REQUIRE(!pl_tex_poll(gpu, tex_race, UINT64_MAX));
+    REQUIRE(!pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex_race, .ptr = out)));
+    // Normal work works again after the late error is reconciled.
+    pl_pass_run(gpu, &rp_later);
+    memset(out, 0, sizeof(out));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex_later, .ptr = out)));
+    REQUIRE(abs((int) out[0] - 64) <= 2);
+    pl_gpu_finish(gpu);
+    pl_tex_destroy(gpu, &tex_race);
+    pl_tex_destroy(gpu, &tex_later);
+    printf("metal: late completion-handler error ordering ok\n");
+
+    // Pending-generation discard must not mark resources terminal while an
+    // older committed generation still references them:
+    // gen0 committed error (unpublished), gen1 committed success touching
+    // resources (success publication held), pending gen2 touching the same
+    // resources and discarded when gen0's error is published.
+    {
+        pl_tex tex_g0 = pl_tex_create(gpu, pl_tex_params(
+            .w = 4, .h = 4, .format = rgba8,
+            .renderable = true, .blit_dst = true, .host_readable = true,
+        ));
+        pl_tex tex_restore = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .renderable = true, .blit_dst = true, .host_readable = true,
+        ));
+        pl_buf race_buf = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf race_order = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf race_src1 = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf race_src2 = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex_g0 && tex_restore && race_buf && race_order &&
+                race_src1 && race_src2);
+        uint8_t data1[sizeof(src)], data2[sizeof(src)];
+        for (int i = 0; i < (int) sizeof(src); i++) {
+            data1[i] = (uint8_t) (i + 1);
+            data2[i] = (uint8_t) (255 - i);
+        }
+        pl_buf_write(gpu, race_src1, 0, data1, sizeof(data1));
+        pl_buf_write(gpu, race_src2, 0, data2, sizeof(data2));
+
+        // gen0: committed error, handler records error but publication held.
+        mtl_test_inject_deferred_cb_error(p);
+        pl_tex_clear(gpu, tex_g0, (float[4]) { 1.0f, 0.0f, 0.0f, 1.0f });
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_deferred_error(p));
+
+        // gen1: committed success touching race resources; success
+        // publication held so the completion state stays in-flight.
+        mtl_test_inject_deferred_cb_success(p);
+        pl_buf_copy(gpu, race_buf, 0, race_src1, 0, sizeof(src));
+        pl_buf_copy(gpu, race_order, 0, race_src1, 0, sizeof(src));
+        pl_tex_clear(gpu, tex_restore,
+                     (float[4]) { 0.25f, 0.5f, 0.75f, 1.0f });
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_deferred_success(p));
+        uint64_t gen1 = p->last_committed_gen;
+        uint64_t gen2 = p->current_gen;
+
+        // Pending gen2 touches the same resources; it is not committed.
+        pl_buf_copy(gpu, race_buf, 0, race_src2, 0, sizeof(src));
+        pl_buf_copy(gpu, race_order, 0, race_src2, 0, sizeof(src));
+        pl_tex_clear(gpu, tex_restore,
+                     (float[4]) { 0.1f, 0.2f, 0.3f, 1.0f });
+
+        // Publish gen0 error and recover via flush: pending gen2 is dropped,
+        // resources must fall back to committed gen1 (not terminal sentinel).
+        mtl_test_publish_deferred_cb_error(p);
+        pl_gpu_flush(gpu);
+        REQUIRE(!pl_gpu_is_failed(gpu));
+        struct pl_buf_metal *rbp = PL_PRIV(race_buf);
+        struct pl_buf_metal *rop = PL_PRIV(race_order);
+        struct pl_tex_metal *trp = PL_PRIV(tex_restore);
+        REQUIRE(rbp->last_gen == gen1 && gen1 != gen2);
+        REQUIRE(rop->last_gen == gen1);
+        REQUIRE(trp->last_gen == gen1);
+        REQUIRE(rbp->last_gen != MTL_FAILED_GEN);
+        REQUIRE(trp->last_gen != MTL_FAILED_GEN);
+        REQUIRE(pl_buf_poll(gpu, race_buf, 0));   // still in use (gen1)
+        REQUIRE(pl_buf_poll(gpu, race_order, 0));
+        REQUIRE(pl_tex_poll(gpu, tex_restore, 0));
+
+        // pl_buf_write must wait for committed gen1 before overwriting.
+        // All GPU state mutations stay on the render thread; the helper
+        // thread only signals a condvar once the wait hook is entered.
+        uint8_t fresh_data[sizeof(src)];
+        for (int i = 0; i < (int) sizeof(fresh_data); i++)
+            fresh_data[i] = (uint8_t) (i * 3 + 17);
+        struct metal_wait_gate gate = {
+            .entered = false,
+            .released = false,
+            .write_done = false,
+            .early = false,
+            .missed = false,
+        };
+        REQUIRE(pthread_mutex_init(&gate.lock, NULL) == 0);
+        REQUIRE(pthread_cond_init(&gate.cond, NULL) == 0);
+        mtl_test_set_wait_hook(p, metal_wait_gate_hook, &gate);
+        pthread_t th;
+        REQUIRE(pthread_create(&th, NULL, metal_wait_release_thread,
+                               &gate) == 0);
+        pl_buf_write(gpu, race_buf, 0, fresh_data, sizeof(fresh_data));
+        pthread_mutex_lock(&gate.lock);
+        gate.write_done = true;
+        bool entered = gate.entered;
+        bool early = gate.early;
+        bool missed = gate.missed;
+        pthread_cond_broadcast(&gate.cond);
+        pthread_mutex_unlock(&gate.lock);
+        pthread_join(th, NULL);
+        REQUIRE(entered);
+        REQUIRE(!early);
+        REQUIRE(!missed);
+        REQUIRE(!pl_gpu_is_failed(gpu));
+        pthread_cond_destroy(&gate.cond);
+        pthread_mutex_destroy(&gate.lock);
+
+        // race_buf has the new host overwrite; race_order has gen1 data
+        // (pending gen2 data must never appear).
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_buf_read(gpu, race_buf, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(fresh_data, out, sizeof(fresh_data));
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_buf_read(gpu, race_order, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(data1, out, sizeof(data1));
+        REQUIRE(!pl_buf_poll(gpu, race_buf, 0));
+        REQUIRE(!pl_tex_poll(gpu, tex_restore, 0));
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex_restore, .ptr = out)));
+        REQUIRE(abs((int) out[0] - 64) <= 2);
+        REQUIRE(abs((int) out[1] - 128) <= 2);
+        REQUIRE(abs((int) out[2] - 191) <= 2);
+        REQUIRE(out[3] == 255);
+        pl_gpu_finish(gpu);
+        REQUIRE(!pl_gpu_is_failed(gpu));
+        pl_buf_destroy(gpu, &race_src2);
+        pl_buf_destroy(gpu, &race_src1);
+        pl_buf_destroy(gpu, &race_order);
+        pl_buf_destroy(gpu, &race_buf);
+        pl_tex_destroy(gpu, &tex_restore);
+        pl_tex_destroy(gpu, &tex_g0);
+        printf("metal: discarded pending gen restores committed generation ok\n");
+    }
+
+    // Restore during wait_resource_ex: wait_resource_ex captures pending
+    // generation D, then older error processing during the wait discards D
+    // and restores the resource to committed generation C. The wait must
+    // re-evaluate the restored stamp instead of overwriting it with failure.
+    {
+        pl_tex tex_g0 = pl_tex_create(gpu, pl_tex_params(
+            .w = 4, .h = 4, .format = rgba8,
+            .renderable = true, .blit_dst = true, .host_readable = true,
+        ));
+        pl_buf wb_poll = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf wb_read = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf ws1 = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf ws2 = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex_g0 && wb_poll && wb_read && ws1 && ws2);
+        uint8_t d1[sizeof(src)], d2[sizeof(src)];
+        for (int i = 0; i < (int) sizeof(src); i++) {
+            d1[i] = (uint8_t) (i * 5 + 3);
+            d2[i] = (uint8_t) (200 - i);
+        }
+        pl_buf_write(gpu, ws1, 0, d1, sizeof(d1));
+        pl_buf_write(gpu, ws2, 0, d2, sizeof(d2));
+
+        // gen0 committed error (unpublished).
+        mtl_test_inject_deferred_cb_error(p);
+        pl_tex_clear(gpu, tex_g0, (float[4]) { 0.0f, 1.0f, 0.0f, 1.0f });
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_deferred_error(p));
+
+        // gen1 committed success touching both buffers (publication held).
+        mtl_test_inject_deferred_cb_success(p);
+        pl_buf_copy(gpu, wb_poll, 0, ws1, 0, sizeof(src));
+        pl_buf_copy(gpu, wb_read, 0, ws1, 0, sizeof(src));
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_deferred_success(p));
+        uint64_t gen1 = p->last_committed_gen;
+        uint64_t gen2 = p->current_gen;
+
+        // Pending gen2 touches both buffers; recovery will discard it.
+        pl_buf_copy(gpu, wb_poll, 0, ws2, 0, sizeof(src));
+        pl_buf_copy(gpu, wb_read, 0, ws2, 0, sizeof(src));
+
+        // Poll captures gen2, publishes gen0 error during wait -> pending gen2
+        // discarded and wb_poll restored to gen1 (in use), not terminal fail.
+        struct metal_hook_ctx hctx = { .publish_error = true };
+        mtl_test_set_wait_hook(p, metal_publish_hook, &hctx);
+        REQUIRE(pl_buf_poll(gpu, wb_poll, 1000000));
+        REQUIRE(hctx.called);
+        struct pl_buf_metal *wbp = PL_PRIV(wb_poll);
+        struct pl_buf_metal *wbr = PL_PRIV(wb_read);
+        REQUIRE(wbp->last_gen == gen1 && gen1 != gen2);
+        REQUIRE(wbp->last_gen != MTL_FAILED_GEN);
+        REQUIRE(wbr->last_gen == gen1);
+
+        // Read on restored gen1 waits for its success publication and returns
+        // gen1 data rather than failing terminal.
+        struct metal_hook_ctx rctx = { .publish_success = true };
+        mtl_test_set_wait_hook(p, metal_publish_hook, &rctx);
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_buf_read(gpu, wb_read, 0, out, sizeof(out)));
+        REQUIRE(rctx.called);
+        REQUIRE_MEMEQ(d1, out, sizeof(d1));
+
+        // After gen1 completed, wb_poll is no longer in use and reads gen1.
+        REQUIRE(!pl_buf_poll(gpu, wb_poll, 0));
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_buf_read(gpu, wb_poll, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(d1, out, sizeof(d1));
+        pl_gpu_finish(gpu);
+        REQUIRE(!pl_gpu_is_failed(gpu));
+        pl_buf_destroy(gpu, &ws2);
+        pl_buf_destroy(gpu, &ws1);
+        pl_buf_destroy(gpu, &wb_read);
+        pl_buf_destroy(gpu, &wb_poll);
+        pl_tex_destroy(gpu, &tex_g0);
+        printf("metal: restore during resource wait retries safely ok\n");
+    }
+
+    // Late error for an older committed generation must not poison a
+    // resource whose latest committed touch is a newer successful generation
+    // (stale committed_gen cleanup).
+    {
+        pl_tex tex_g0 = pl_tex_create(gpu, pl_tex_params(
+            .w = 4, .h = 4, .format = rgba8,
+            .renderable = true, .blit_dst = true, .host_readable = true,
+        ));
+        pl_buf obuf = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf os0 = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf os1 = pl_buf_create(gpu, pl_buf_params(
+            .size = sizeof(src),
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex_g0 && obuf && os0 && os1);
+        uint8_t od0[sizeof(src)], od1[sizeof(src)];
+        for (int i = 0; i < (int) sizeof(src); i++) {
+            od0[i] = (uint8_t) (i + 9);
+            od1[i] = (uint8_t) (i * 7 + 21);
+        }
+        pl_buf_write(gpu, os0, 0, od0, sizeof(od0));
+        pl_buf_write(gpu, os1, 0, od1, sizeof(od1));
+
+        mtl_test_inject_deferred_cb_error(p);
+        pl_buf_copy(gpu, obuf, 0, os0, 0, sizeof(src));
+        pl_tex_clear(gpu, tex_g0, (float[4]) { 0.0f, 0.0f, 1.0f, 1.0f });
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_deferred_error(p));
+        uint64_t gen0 = p->last_committed_gen;
+
+        mtl_test_inject_deferred_cb_success(p);
+        pl_buf_copy(gpu, obuf, 0, os1, 0, sizeof(src));
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_deferred_success(p));
+        uint64_t gen1 = p->last_committed_gen;
+        struct pl_buf_metal *obp = PL_PRIV(obuf);
+        REQUIRE(obp->last_gen == gen1 && gen1 != gen0);
+        REQUIRE(obp->committed_gen == gen0);
+
+        mtl_test_publish_deferred_cb_success(p);
+        mtl_test_publish_deferred_cb_error(p);
+        REQUIRE(pl_metal_recover(m));
+        REQUIRE(!pl_gpu_is_failed(gpu));
+        REQUIRE(obp->last_gen != MTL_FAILED_GEN);
+        REQUIRE(obp->last_gen == gen1);
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_buf_read(gpu, obuf, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(od1, out, sizeof(od1));
+        pl_gpu_finish(gpu);
+        pl_buf_destroy(gpu, &os1);
+        pl_buf_destroy(gpu, &os0);
+        pl_buf_destroy(gpu, &obuf);
+        pl_tex_destroy(gpu, &tex_g0);
+        printf("metal: stale committed_gen does not over-poison ok\n");
+    }
+
+    // Repeated recoveries: failed-generation tracking stays bounded while
+    // live resources (both old successful and failed ones) remain accurate.
+    pl_buf persist = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(src),
+        .host_writable = true,
+        .host_readable = true,
+    ));
+    pl_buf persist_src = pl_buf_create(gpu, pl_buf_params(
+        .size = sizeof(src),
+        .host_writable = true,
+        .host_readable = true,
+    ));
+    REQUIRE(persist && persist_src);
+    pl_buf_write(gpu, persist_src, 0, src, sizeof(src));
+    pl_buf_copy(gpu, persist, 0, persist_src, 0, sizeof(src));
+    pl_gpu_finish(gpu);
+
+    pl_tex tex_first_fail = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = rgba8,
+        .renderable = true, .host_readable = true,
+    ));
+    pl_tex tex_loop = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = rgba8,
+        .renderable = true, .host_readable = true,
+    ));
+    REQUIRE(tex_first_fail && tex_loop);
+    enum { RECOVERIES = 64 };
+    for (int i = 0; i < RECOVERIES; i++) {
+        struct pl_pass_run_params lr = rp;
+        lr.target = i == 0 ? tex_first_fail : tex_loop;
+        lr.timer = NULL;
+        mtl_test_inject_cb_error(p, 1);
+        pl_pass_run(gpu, &lr);
+        pl_gpu_finish(gpu);
+        REQUIRE(!pl_gpu_is_failed(gpu));
+    }
+    REQUIRE(p->num_failed_gens <= MTL_FAILED_GEN_RING);
+    REQUIRE(p->num_failed_gens == MTL_FAILED_GEN_RING);
+    // The first failed resource stays failed after its generation is evicted
+    // from the bounded ring.
+    REQUIRE(!pl_tex_poll(gpu, tex_first_fail, 0));
+    REQUIRE(!pl_tex_poll(gpu, tex_first_fail, UINT64_MAX));
+    REQUIRE(!pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex_first_fail, .ptr = out)));
+    // The old successful buffer was not falsely marked failed.
+    memset(out, 0, sizeof(out));
+    REQUIRE(pl_buf_read(gpu, persist, 0, out, sizeof(out)));
+    REQUIRE_MEMEQ(src, out, sizeof(src));
+    // Normal GPU work still works.
+    pl_pass_run(gpu, &rp);
+    memset(out, 0, sizeof(out));
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = out)));
+    REQUIRE(abs((int) out[0] - 64) <= 2);
+    pl_gpu_finish(gpu);
+    pl_tex_destroy(gpu, &tex_first_fail);
+    pl_tex_destroy(gpu, &tex_loop);
+    pl_buf_destroy(gpu, &persist_src);
+    pl_buf_destroy(gpu, &persist);
+    printf("metal: repeated recovery with bounded failed-gen tracking ok\n");
+
+    // Swapchain: if a drawable is available, fail the committed work and then
+    // publish the error after another uncommitted drawable clear so
+    // swap_buffers() must detect/discard the frame instead of presenting it.
+    {
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.drawableSize = CGSizeMake(16, 16);
+        pl_swapchain sw = pl_metal_create_swapchain(m,
+            pl_metal_swapchain_params(.layer = (__bridge void *) layer));
+        REQUIRE(sw);
+        struct pl_swapchain_frame frame;
+        if (pl_swapchain_start_frame(sw, &frame)) {
+            mtl_test_inject_deferred_cb_error(p);
+            pl_tex_clear(gpu, frame.fbo,
+                         (float[4]) { 0.2f, 0.4f, 0.6f, 1.0f });
+            pl_gpu_flush(gpu);
+            REQUIRE(metal_wait_deferred_error(p));
+            pl_tex_clear(gpu, frame.fbo,
+                         (float[4]) { 0.6f, 0.4f, 0.2f, 1.0f });
+            mtl_test_publish_deferred_cb_error(p);
+            REQUIRE(pl_swapchain_submit_frame(sw));
+            pl_swapchain_swap_buffers(sw);
+            REQUIRE(!pl_gpu_is_failed(gpu));
+            printf("metal: swapchain failed/discarded frame drop ok\n");
+        } else {
+            printf("metal: no swapchain drawable in headless mode - "
+                   "failed-frame drop path not exercised\n");
+        }
+        pl_swapchain_destroy(&sw);
+    }
+
+    pl_buf_destroy(gpu, &srcbuf);
+    pl_buf_destroy(gpu, &stale);
+    pl_timer_destroy(gpu, &timer);
+    pl_pass_destroy(gpu, &pass);
+    pl_tex_destroy(gpu, &tex_up);
+    pl_tex_destroy(gpu, &tex);
+    pl_metal_destroy(&m);
+
+    // Unrecoverable device error remains sticky and pl_metal_recover() fails.
+    pl_metal bad = pl_metal_create(log, NULL);
+    REQUIRE(bad);
+    pl_gpu bgpu = bad->gpu;
+    struct pl_gpu_metal *bp = PL_PRIV(bgpu);
+    pl_fmt brgba8 = pl_find_named_fmt(bgpu, "rgba8");
+    REQUIRE(brgba8);
+    pl_tex btex = pl_tex_create(bgpu, pl_tex_params(
+        .w = 4, .h = 4, .format = brgba8,
+        .renderable = true, .blit_dst = true, .host_readable = true,
+    ));
+    REQUIRE(btex);
+    mtl_test_inject_device_error(bp);
+    pl_tex_clear(bgpu, btex, (float[4]) { 1.0f, 0.0f, 0.0f, 1.0f });
+    pl_gpu_flush(bgpu);
+    REQUIRE(!pl_metal_recover(bad));
+    REQUIRE(pl_gpu_is_failed(bgpu));
+    REQUIRE(!pl_metal_recover(bad));
+    REQUIRE(pl_gpu_is_failed(bgpu));
+    uint8_t badpx[4 * 4 * 4] = { 0 };
+    REQUIRE(!pl_tex_download(bgpu, pl_tex_transfer_params(
+        .tex = btex, .ptr = badpx)));
+    pl_tex_destroy(bgpu, &btex);
+    pl_metal_destroy(&bad);
+    printf("metal: unrecoverable device failure stays failed ok\n");
+}
+
 int main()
 {
     pl_log log = pl_test_logger();
@@ -3716,6 +4456,9 @@ int main()
     // ---- deferred upload callbacks and resource retention ----
     metal_callback_tests(gpu);
     metal_callback_destroy_test(log);
+
+    // ---- recoverable command-buffer errors and fatal device failure ----
+    metal_error_recovery_tests(log);
 
     // ---- full libplacebo GPU test suite against the Metal backend ----
     printf("metal: --- running libplacebo gpu test suite ---\n");

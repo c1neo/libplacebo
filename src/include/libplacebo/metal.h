@@ -77,6 +77,26 @@ struct pl_metal_display_info {
 PL_API bool pl_metal_probe_display(uint32_t display_id,
                                    struct pl_metal_display_info *out);
 
+// Attempt to recover from a recoverable Metal command-buffer failure.
+//
+// Individual command-buffer failures (e.g. GPU page faults or timeouts) are
+// handled automatically at command-buffer boundaries: the failed generation's
+// work is abandoned, any uncommitted work encoded after it is discarded, and
+// a fresh command buffer is created. This call waits for previously submitted
+// work so latent command-buffer errors are observed and reconciled, and
+// returns true if the GPU is usable afterwards. It returns false if the
+// device/queue failed unrecoverably, in which case pl_gpu_is_failed() stays
+// true and the GPU must be destroyed and recreated.
+//
+// Resources whose last GPU touch was in a failed/discarded generation report a
+// terminal failure: pl_buf_poll/pl_tex_poll return false (no longer in use),
+// while reads/downloads fail. A host write (pl_buf_write) or a new GPU
+// clear/upload/pass reinitializes the resource. The Metal swapchain drops
+// frames whose pending work was failed or discarded instead of presenting
+// stale contents.
+PL_API bool pl_metal_recover(pl_metal metal);
+
+
 struct pl_metal_swapchain_params {
     // CAMetalLayer to present onto (bridged to void *). Required.
     void *layer;

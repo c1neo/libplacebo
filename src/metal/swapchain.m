@@ -1194,10 +1194,42 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
 
     bool presented = false;
 
+    // Capture the generation containing this frame's pending work before
+    // flushing: if recovery discards that pending generation, the resource
+    // stamp may legitimately restore an older committed generation, so the
+    // discarded frame generation itself must be checked too.
+    struct pl_gpu_metal *gp = PL_PRIV(gpu);
+    uint64_t frame_gen = 0;
+    if (p->fbo)
+        frame_gen = ((struct pl_tex_metal *) PL_PRIV(p->fbo))->last_gen;
+
     // Flush any pending libplacebo work so all rendering command buffers are
     // committed on `queue` before the present command buffer is committed.
     mtl_drain_callbacks(gpu);
     pl_gpu_flush(gpu);
+
+    // If flushing recovered from a command-buffer failure, the drawable's
+    // pending work may have been discarded or its generation failed. Never
+    // present stale/unrendered contents; release the frame safely instead.
+    bool frame_failed = pl_gpu_is_failed(gpu);
+    if (!frame_failed && frame_gen && metal_gen_failed(gp, frame_gen))
+        frame_failed = true;
+    if (!frame_failed && p->fbo) {
+        struct pl_tex_metal *fp = PL_PRIV(p->fbo);
+        if (fp->last_gen && metal_gen_failed(gp, fp->last_gen))
+            frame_failed = true;
+    }
+    if (frame_failed) {
+        PL_WARN(sw, "Metal swapchain: dropping frame whose GPU work failed "
+                "or was discarded");
+        if (p->fbo)
+            pl_tex_destroy(gpu, &p->fbo);
+        if (p->drawable)
+            [(__bridge id<CAMetalDrawable>) p->drawable release];
+        p->drawable = NULL;
+        p->submitted = false;
+        return;
+    }
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = queue ? [queue commandBuffer] : nil;

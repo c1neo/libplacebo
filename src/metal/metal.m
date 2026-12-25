@@ -116,6 +116,13 @@ void pl_metal_destroy(pl_metal *pmetal)
     *pmetal = NULL;
 }
 
+bool pl_metal_recover(pl_metal metal)
+{
+    if (!metal || !metal->gpu)
+        return false;
+    return mtl_gpu_recover(metal->gpu);
+}
+
 pl_metal pl_metal_get(pl_gpu gpu)
 {
     if (!gpu)

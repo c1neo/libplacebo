@@ -106,9 +106,21 @@ struct mtl_tex_cache_entry;
 struct pl_metal_tex_cache_t;
 struct mtl_timer_entry;
 struct mtl_timer_segment;
+struct mtl_cb_state;
+struct pl_tex_metal;
+struct pl_buf_metal;
 
 // Bounded pool of completed counter sample buffers (see gpu.m).
 #define MTL_TIMER_POOL_MAX 4
+
+// Sentinel stored in a resource's last_gen when its submission failed or was
+// discarded. Resources are marked at failure time so failed-generation state
+// does not need to be retained forever.
+#define MTL_FAILED_GEN UINT64_MAX
+
+// Bounded recent failed-generation history (ring). Resources keep long-term
+// safety via the sentinel above; this ring covers recent/internal waits.
+#define MTL_FAILED_GEN_RING 16
 
 struct pl_gpu_metal {
     struct pl_gpu_fns impl;
@@ -128,7 +140,36 @@ struct pl_gpu_metal {
     bool pending_work;      // pending_cb has encoded GPU work since commit
     void *sync_event;       // id<MTLSharedEvent>   (+1 retained)
     uint64_t current_gen;   // generation of pending_cb (starts at 1)
+    uint64_t last_committed_gen; // highest generation actually committed
     struct mtl_failed_flag *cb_failed; // shared, refcounted failure flag
+
+    // Per-command-buffer completion state, used to distinguish recoverable
+    // command-buffer errors from fatal device failures without touching the
+    // gpu from Metal's completion-handler threads.
+    struct mtl_cb_state **cb_states;
+    size_t num_cb_states;
+    size_t cap_cb_states;
+
+    // Bounded ring of recent failed/discarded generations, plus whether the
+    // latest committed generation failed. Live resources are stamped with
+    // MTL_FAILED_GEN at failure time, so evicting old ring entries never makes
+    // a live failed resource look successful.
+    uint64_t failed_gens[MTL_FAILED_GEN_RING];
+    unsigned failed_gen_head;
+    unsigned num_failed_gens;
+    bool last_committed_failed;
+
+    // Live resource lists used to mark failed generations on their owners.
+    struct pl_tex_metal *texs_head;
+    struct pl_buf_metal *bufs_head;
+
+    // Internal test-only fault injection (never part of the public API).
+    int test_fail_cmd_buffers;
+    bool test_fail_device;
+    bool test_hold_cb_error;
+    bool test_hold_cb_success;
+    void (*test_wait_cb)(struct pl_gpu_metal *p, void *priv);
+    void *test_wait_priv;
 
     // Streaming VBO/IBO buffers for inline vertex/index data.
     struct mtl_stream_buf vbuf, ibuf;
@@ -230,7 +271,11 @@ static inline MTLVertexFormat mtl_vertex_fmt(pl_fmt fmt)
 // that touched it (for synchronization/waits).
 struct pl_tex_metal {
     void *tex;          // id<MTLTexture> (+1 retained)
-    uint64_t last_gen;
+    uint64_t last_gen;      // latest (possibly pending) GPU touch or sentinel
+    uint64_t committed_gen; // last committed GPU touch (for restoring pending)
+    struct pl_tex_metal *prev, *next;
+    struct pl_gpu_metal *owner; // gpu while linked in its live-resource list
+    bool linked;
     void *cache_entry;  // owning pl_metal_tex_cache entry, if acquired from one
 };
 
@@ -238,7 +283,11 @@ struct pl_tex_metal {
 // unified memory), so pl_buf.data points straight at [buf contents].
 struct pl_buf_metal {
     void *buf;          // id<MTLBuffer> (+1 retained)
-    uint64_t last_gen;
+    uint64_t last_gen;      // latest (possibly pending) GPU touch or sentinel
+    uint64_t committed_gen; // last committed GPU touch (for restoring pending)
+    struct pl_buf_metal *prev, *next;
+    struct pl_gpu_metal *owner;
+    bool linked;
 };
 
 // Per-pass private. One of render_pso / compute_pso is set.
@@ -265,8 +314,39 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue);
 void    mtl_setup_formats(struct pl_gpu_t *gpu);
 
 // Synchronization helpers (gpu.m). Exposed for swapchain.m compatibility.
+enum mtl_wait_result {
+    MTL_WAIT_TIMEOUT = 0, // still in flight / timed out
+    MTL_WAIT_DONE    = 1, // completed successfully
+    MTL_WAIT_FAILED  = 2, // terminal failure (failed/discarded gen or fatal GPU)
+};
+
 bool    metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait);
 bool    metal_wait_gen(struct pl_gpu_metal *p, uint64_t gen, uint64_t timeout);
+enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
+                                       uint64_t timeout);
+bool    metal_gen_failed(const struct pl_gpu_metal *p, uint64_t gen);
+bool    mtl_gpu_recover(pl_gpu gpu);
+void    mtl_wait_all_committed(struct pl_gpu_metal *p);
+
+// Live-resource list helpers (gpu_tex.m).
+void    mtl_tex_link(struct pl_gpu_metal *p, struct pl_tex_metal *tp);
+void    mtl_tex_unlink(struct pl_gpu_metal *p, struct pl_tex_metal *tp);
+void    mtl_buf_link(struct pl_gpu_metal *p, struct pl_buf_metal *bp);
+void    mtl_buf_unlink(struct pl_gpu_metal *p, struct pl_buf_metal *bp);
+
+// Internal fault-injection seams for the Metal tests (not public API).
+void    mtl_test_inject_cb_error(struct pl_gpu_metal *p, int count);
+void    mtl_test_inject_device_error(struct pl_gpu_metal *p);
+void    mtl_test_inject_deferred_cb_error(struct pl_gpu_metal *p);
+bool    mtl_test_deferred_cb_error_ready(struct pl_gpu_metal *p);
+void    mtl_test_publish_deferred_cb_error(struct pl_gpu_metal *p);
+void    mtl_test_inject_deferred_cb_success(struct pl_gpu_metal *p);
+bool    mtl_test_deferred_cb_success_ready(struct pl_gpu_metal *p);
+void    mtl_test_publish_deferred_cb_success(struct pl_gpu_metal *p);
+void    mtl_test_set_wait_hook(struct pl_gpu_metal *p,
+                               void (*cb)(struct pl_gpu_metal *, void *),
+                               void *priv);
+bool    mtl_test_cb_error_is_fatal(void *ns_error);
 static inline bool metal_is_failed(struct pl_gpu_metal *p)
 {
     if (p->failed || p->is_failed)
@@ -280,12 +360,20 @@ void    mtl_mark_failed(struct pl_gpu_metal *p);
 
 static inline void metal_stamp_buf(struct pl_gpu_metal *p, pl_buf buf)
 {
-    ((struct pl_buf_metal *) PL_PRIV(buf))->last_gen = p->current_gen;
+    struct pl_buf_metal *bp = PL_PRIV(buf);
+    if (bp->last_gen == p->current_gen)
+        return;
+    bp->committed_gen = bp->last_gen;
+    bp->last_gen = p->current_gen;
 }
 
 static inline void metal_stamp_tex(struct pl_gpu_metal *p, pl_tex tex)
 {
-    ((struct pl_tex_metal *) PL_PRIV(tex))->last_gen = p->current_gen;
+    struct pl_tex_metal *tp = PL_PRIV(tex);
+    if (tp->last_gen == p->current_gen)
+        return;
+    tp->committed_gen = tp->last_gen;
+    tp->last_gen = p->current_gen;
 }
 
 // pl_gpu_fns slot implementations (defined across gpu.m / gpu_tex.m / gpu_pass.m).

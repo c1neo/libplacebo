@@ -25,6 +25,7 @@
 #import <Metal/Metal.h>
 
 #include <IOSurface/IOSurfaceRef.h>
+#include <time.h>
 
 #include "gpu.h"
 
@@ -40,13 +41,105 @@ static MTLRegion mtl_region(pl_rect3d rc, int dims)
     return region;
 }
 
-static bool wait_resource(pl_gpu gpu, uint64_t *last_gen)
+void mtl_tex_link(struct pl_gpu_metal *p, struct pl_tex_metal *tp)
+{
+    tp->prev = NULL;
+    tp->next = p->texs_head;
+    if (p->texs_head)
+        p->texs_head->prev = tp;
+    p->texs_head = tp;
+    tp->owner = p;
+    tp->linked = true;
+}
+
+void mtl_tex_unlink(struct pl_gpu_metal *p, struct pl_tex_metal *tp)
+{
+    if (!tp->linked)
+        return;
+    if (tp->prev)
+        tp->prev->next = tp->next;
+    else
+        p->texs_head = tp->next;
+    if (tp->next)
+        tp->next->prev = tp->prev;
+    tp->prev = tp->next = NULL;
+    tp->owner = NULL;
+    tp->linked = false;
+}
+
+void mtl_buf_link(struct pl_gpu_metal *p, struct pl_buf_metal *bp)
+{
+    bp->prev = NULL;
+    bp->next = p->bufs_head;
+    if (p->bufs_head)
+        p->bufs_head->prev = bp;
+    p->bufs_head = bp;
+    bp->owner = p;
+    bp->linked = true;
+}
+
+void mtl_buf_unlink(struct pl_gpu_metal *p, struct pl_buf_metal *bp)
+{
+    if (!bp->linked)
+        return;
+    if (bp->prev)
+        bp->prev->next = bp->next;
+    else
+        p->bufs_head = bp->next;
+    if (bp->next)
+        bp->next->prev = bp->prev;
+    bp->prev = bp->next = NULL;
+    bp->owner = NULL;
+    bp->linked = false;
+}
+
+static uint64_t mtl_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static enum mtl_wait_result wait_resource_ex(pl_gpu gpu, uint64_t *last_gen,
+                                            uint64_t *committed_gen,
+                                            uint64_t timeout)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
-    if (*last_gen && !metal_wait_gen(p, *last_gen, UINT64_MAX))
-        return false;
-    *last_gen = 0;
-    return true;
+    uint64_t start = timeout == UINT64_MAX ? 0 : mtl_now_ns();
+    for (;;) {
+        uint64_t gen = *last_gen;
+        if (!gen)
+            return MTL_WAIT_DONE;
+        if (gen == MTL_FAILED_GEN)
+            return MTL_WAIT_FAILED;
+        uint64_t remaining = timeout;
+        if (timeout != UINT64_MAX) {
+            uint64_t elapsed = mtl_now_ns() - start;
+            remaining = elapsed >= timeout ? 0 : timeout - elapsed;
+        }
+        enum mtl_wait_result r = metal_wait_gen_ex(p, gen, remaining);
+        // Waiting may process an older command-buffer error and restore this
+        // resource from a discarded pending generation to an older committed
+        // generation. Re-evaluate the restored stamp with remaining timeout
+        // instead of clobbering it.
+        if (*last_gen != gen)
+            continue;
+        if (r == MTL_WAIT_DONE) {
+            *last_gen = 0;
+            *committed_gen = 0;
+        } else if (r == MTL_WAIT_FAILED) {
+            *last_gen = MTL_FAILED_GEN;
+            *committed_gen = MTL_FAILED_GEN;
+        }
+        return r;
+    }
+}
+
+static bool wait_resource(pl_gpu gpu, uint64_t *last_gen,
+                          uint64_t *committed_gen)
+{
+    return wait_resource_ex(gpu, last_gen, committed_gen,
+                            UINT64_MAX) == MTL_WAIT_DONE;
 }
 
 // ------------------------------------------------------ upload staging pool
@@ -391,13 +484,14 @@ pl_buf mtl_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
             buf->data = mbuf.contents;
     }
 
+    mtl_buf_link(PL_PRIV(gpu), bp);
     return buf;
 }
 
 void mtl_buf_destroy(pl_gpu gpu, pl_buf buf)
 {
-    (void) gpu;
     struct pl_buf_metal *bp = PL_PRIV(buf);
+    mtl_buf_unlink(PL_PRIV(gpu), bp);
     // Metal command buffers retain referenced resources until completion, so
     // there is no need to block the CPU waiting for prior GPU use here.
     if (bp->buf)
@@ -409,11 +503,26 @@ void mtl_buf_write(pl_gpu gpu, pl_buf buf, size_t offset,
                    const void *data, size_t size)
 {
     mtl_drain_callbacks(gpu);
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
     struct pl_buf_metal *bp = PL_PRIV(buf);
-    bool ok = wait_resource(gpu, &bp->last_gen);
+    enum mtl_wait_result r = wait_resource_ex(gpu, &bp->last_gen,
+                                              &bp->committed_gen,
+                                              UINT64_MAX);
     mtl_drain_callbacks(gpu);
-    if (!ok)
+    if (r == MTL_WAIT_FAILED) {
+        // Before clearing a recoverable failed sentinel and overwriting,
+        // ensure all previously committed submissions that could reference
+        // this buffer are synchronized/completed.
+        mtl_wait_all_committed(p);
+        if (metal_is_failed(p))
+            return;
+        // The failed/discarded submission is now complete/abandoned. Allow a
+        // host overwrite to reinitialize the buffer contents.
+        bp->last_gen = 0;
+        bp->committed_gen = 0;
+    } else if (r != MTL_WAIT_DONE) {
         return;
+    }
     if (!bp->buf)
         return;
     uint8_t *dst = (uint8_t *) ((__bridge id<MTLBuffer>) bp->buf).contents;
@@ -426,7 +535,7 @@ bool mtl_buf_read(pl_gpu gpu, pl_buf buf, size_t offset,
 {
     mtl_drain_callbacks(gpu);
     struct pl_buf_metal *bp = PL_PRIV(buf);
-    bool ok = wait_resource(gpu, &bp->last_gen);
+    bool ok = wait_resource(gpu, &bp->last_gen, &bp->committed_gen);
     mtl_drain_callbacks(gpu);
     if (!ok)
         return false;
@@ -477,11 +586,12 @@ void mtl_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset,
 bool mtl_buf_poll(pl_gpu gpu, pl_buf buf, uint64_t timeout)
 {
     mtl_drain_callbacks(gpu);
-    struct pl_gpu_metal *p = PL_PRIV(gpu);
     struct pl_buf_metal *bp = PL_PRIV(buf);
-    bool done = metal_wait_gen(p, bp->last_gen, timeout);
+    enum mtl_wait_result r = wait_resource_ex(gpu, &bp->last_gen,
+                                              &bp->committed_gen, timeout);
     mtl_drain_callbacks(gpu);
-    return !done;
+    // Completed and terminally failed buffers are both no longer in use.
+    return r == MTL_WAIT_TIMEOUT;
 }
 
 // --------------------------------------------------------------- textures
@@ -559,6 +669,7 @@ pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
             [mtex retain];
             tp->tex = (__bridge void *) mtex;
             tex->shared_mem = params->shared_mem;
+            mtl_tex_link(PL_PRIV(gpu), tp);
             return tex;
         }
 
@@ -599,6 +710,7 @@ pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
                 tex->params.renderable = true;
             tp->tex = (__bridge void *) mtex;
             tex->shared_mem = params->shared_mem;
+            mtl_tex_link(PL_PRIV(gpu), tp);
             return tex;
         }
 
@@ -674,6 +786,7 @@ pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
             if (!mtl_tex_upload(gpu, &ul))
                 goto error;
         }
+        mtl_tex_link(PL_PRIV(gpu), tp);
         return tex;
     }
 
@@ -717,6 +830,8 @@ pl_tex mtl_tex_wrap_external(pl_gpu gpu, void *mtl_texture, pl_fmt fmt,
 void mtl_tex_free_raw(pl_tex tex)
 {
     struct pl_tex_metal *tp = PL_PRIV(tex);
+    if (tp->owner)
+        mtl_tex_unlink(tp->owner, tp);
     // Metal command buffers retain referenced resources until completion, so
     // release immediately instead of blocking on the last GPU generation.
     if (tp->tex) {
@@ -909,18 +1024,23 @@ bool mtl_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params)
         // have written this shared texture through an imported/exported alias
         // (whose generation lives on another pl_tex object).
         struct pl_gpu_metal *p = PL_PRIV(gpu);
-        uint64_t wait_gen = p->pending_work ? p->current_gen
-                           : p->current_gen > 0 ? p->current_gen - 1 : 0;
-        if (!metal_wait_gen(p, wait_gen, UINT64_MAX))
+        uint64_t wait_gen = 0;
+        if (p->pending_work)
+            wait_gen = p->current_gen;
+        else if (p->last_committed_gen &&
+                 !metal_gen_failed(p, p->last_committed_gen))
+            wait_gen = p->last_committed_gen;
+        if (wait_gen &&
+            metal_wait_gen_ex(p, wait_gen, UINT64_MAX) != MTL_WAIT_DONE)
             return false;
-        if (!wait_resource(gpu, &tp->last_gen))
+        if (!wait_resource(gpu, &tp->last_gen, &tp->committed_gen))
             return false;
         mtl_drain_callbacks(gpu);
 
         uint8_t *dst;
         if (params->buf) {
             struct pl_buf_metal *bp = PL_PRIV(params->buf);
-            if (!wait_resource(gpu, &bp->last_gen))
+            if (!wait_resource(gpu, &bp->last_gen, &bp->committed_gen))
                 return false;
             id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>) bp->buf;
             if (!mbuf)
@@ -1080,9 +1200,9 @@ void mtl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
 bool mtl_tex_poll(pl_gpu gpu, pl_tex tex, uint64_t timeout)
 {
     mtl_drain_callbacks(gpu);
-    struct pl_gpu_metal *p = PL_PRIV(gpu);
     struct pl_tex_metal *tp = PL_PRIV(tex);
-    bool done = metal_wait_gen(p, tp->last_gen, timeout);
+    enum mtl_wait_result r = wait_resource_ex(gpu, &tp->last_gen,
+                                              &tp->committed_gen, timeout);
     mtl_drain_callbacks(gpu);
-    return !done;
+    return r == MTL_WAIT_TIMEOUT;
 }

@@ -264,6 +264,13 @@ bool pl_metal_fx_upscale(pl_metal_fx fx, pl_gpu gpu, pl_tex src, pl_tex dst)
 
     struct pl_tex_metal *sp = PL_PRIV(src);
     struct pl_tex_metal *dp = PL_PRIV(dst);
+    if (metal_gen_failed(p, sp->last_gen) ||
+        metal_gen_failed(p, dp->last_gen))
+    {
+        pl_err(fx->log, "MetalFX: input/output texture generation failed "
+               "or was discarded");
+        return false;
+    }
     id<MTLTexture> src_mtex = (__bridge id<MTLTexture>) sp->tex;
     id<MTLTexture> dst_mtex = (__bridge id<MTLTexture>) dp->tex;
     if (!src_mtex || !dst_mtex) {
