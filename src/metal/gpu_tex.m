@@ -143,6 +143,23 @@ static bool wait_resource(pl_gpu gpu, uint64_t *last_gen,
                             UINT64_MAX) == MTL_WAIT_DONE;
 }
 
+// Conservative non-blocking check for the zero-copy/idle fast paths. Failed,
+// discarded, uncommitted, or completion-state-pending generations are treated
+// as requiring the slow synchronization path.
+bool metal_resource_busy(struct pl_gpu_metal *p, uint64_t last_gen)
+{
+    if (!last_gen)
+        return false;
+    if (last_gen == MTL_FAILED_GEN || metal_gen_failed(p, last_gen))
+        return true;
+    if (last_gen == p->current_gen || last_gen > p->last_committed_gen)
+        return true;
+    if (metal_gen_tracked(p, last_gen))
+        return true;
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+    return !ev || ev.signaledValue < last_gen;
+}
+
 // ------------------------------------------------------ upload staging pool
 //
 // CPU uploads are copied synchronously into shared MTLBuffers and then blitted
@@ -549,29 +566,95 @@ void mtl_buf_write(pl_gpu gpu, pl_buf buf, size_t offset,
     mtl_drain_callbacks(gpu);
     struct pl_gpu_metal *p = PL_PRIV(gpu);
     struct pl_buf_metal *bp = PL_PRIV(buf);
-    enum mtl_wait_result r = wait_resource_ex(gpu, &bp->last_gen,
-                                              &bp->committed_gen,
-                                              UINT64_MAX);
-    mtl_drain_callbacks(gpu);
-    if (r == MTL_WAIT_FAILED) {
-        // Before clearing a recoverable failed sentinel and overwriting,
-        // ensure all previously committed submissions that could reference
-        // this buffer are synchronized/completed.
-        mtl_wait_all_committed(p);
-        if (metal_is_failed(p))
-            return;
-        // The failed/discarded submission is now complete/abandoned. Allow a
-        // host overwrite to reinitialize the buffer contents.
+    if (!bp->buf || size == 0)
+        return;
+
+    // A generation whose event already signaled but whose completion state
+    // is still tracked (e.g. deferred success/error publication) must be
+    // resolved before overwriting, so wait through the normal sync path
+    // instead of queueing an asynchronous staged blit.
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+    bool pending_resolution = metal_gen_tracked(p, bp->last_gen) &&
+        (!ev || ev.signaledValue >= bp->last_gen);
+
+    // Host-mapped buffers expose `buf->data` directly, odd sizes cannot use
+    // a 4-byte-aligned Metal blit, and failed/discarded generations must go
+    // through the error-recovery wait path before overwriting.
+    bool need_sync = buf->params.host_mapped || (size % 4) != 0 ||
+                     !p->pending_cb || metal_is_failed(p) ||
+                     bp->last_gen == MTL_FAILED_GEN ||
+                     metal_gen_failed(p, bp->last_gen) ||
+                     pending_resolution;
+    if (!need_sync && !metal_resource_busy(p, bp->last_gen)) {
+        // Zero-copy fast path: no pending GPU use and no failed stamp.
         bp->last_gen = 0;
         bp->committed_gen = 0;
-    } else if (r != MTL_WAIT_DONE) {
+        uint8_t *dst =
+            (uint8_t *) ((__bridge id<MTLBuffer>) bp->buf).contents;
+        if (dst)
+            memcpy(dst + offset, data, size);
         return;
     }
-    if (!bp->buf)
+
+    if (need_sync) {
+        id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>) bp->buf;
+        [mbuf retain];
+        enum mtl_wait_result r = wait_resource_ex(gpu, &bp->last_gen,
+                                                  &bp->committed_gen,
+                                                  UINT64_MAX);
+        if (r == MTL_WAIT_FAILED) {
+            // Before clearing a recoverable failed sentinel and overwriting,
+            // ensure all previously committed submissions that could
+            // reference this buffer are synchronized/completed.
+            mtl_wait_all_committed(p);
+            if (metal_is_failed(p)) {
+                [mbuf release];
+                return;
+            }
+            // The failed/discarded submission is now complete/abandoned.
+            bp->last_gen = 0;
+            bp->committed_gen = 0;
+        } else if (r != MTL_WAIT_DONE) {
+            [mbuf release];
+            return;
+        }
+        mtl_drain_callbacks(gpu);
+        uint8_t *dst = (uint8_t *) mbuf.contents;
+        if (dst)
+            memcpy(dst + offset, data, size);
+        [mbuf release];
         return;
-    uint8_t *dst = (uint8_t *) ((__bridge id<MTLBuffer>) bp->buf).contents;
-    if (dst)
-        memcpy(dst + offset, data, size);
+    }
+
+    // The buffer is in use by a valid pending/committed command buffer.
+    // Stage the bytes and queue an ordered blit instead of blocking the CPU.
+    @autoreleasepool {
+        size_t stage_off = 0;
+        id<MTLBuffer> stage = stage_buf_alloc(gpu, size, &stage_off);
+        if (!stage)
+            return;
+        uint8_t *src = (uint8_t *) stage.contents + stage_off;
+        if (!src)
+            return;
+        memcpy(src, data, size);
+
+        id<MTLCommandBuffer> cb =
+            (__bridge id<MTLCommandBuffer>) p->pending_cb;
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) {
+            PL_ERR(gpu, "Metal: failed creating blit encoder for buffer write");
+            mtl_mark_failed(p);
+            return;
+        }
+        [blit copyFromBuffer:stage
+                sourceOffset:(NSUInteger) stage_off
+                    toBuffer:(__bridge id<MTLBuffer>) bp->buf
+           destinationOffset:(NSUInteger) offset
+                        size:(NSUInteger) size];
+        [blit endEncoding];
+        p->pending_work = true;
+        metal_stamp_buf(p, buf);
+    }
 }
 
 bool mtl_buf_read(pl_gpu gpu, pl_buf buf, size_t offset,
@@ -579,17 +662,23 @@ bool mtl_buf_read(pl_gpu gpu, pl_buf buf, size_t offset,
 {
     mtl_drain_callbacks(gpu);
     struct pl_buf_metal *bp = PL_PRIV(buf);
+    id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>) bp->buf;
+    if (mbuf)
+        [mbuf retain];
     bool ok = wait_resource(gpu, &bp->last_gen, &bp->committed_gen);
     mtl_drain_callbacks(gpu);
-    if (!ok)
+    if (!ok || !mbuf) {
+        [mbuf release];
         return false;
-    if (!bp->buf)
-        return false;
-    const uint8_t *src = (const uint8_t *) ((__bridge id<MTLBuffer>) bp->buf).contents;
-    if (!src)
-        return false;
-    memcpy(dest, src + offset, size);
-    return true;
+    }
+    const uint8_t *src = (const uint8_t *) mbuf.contents;
+    bool read_ok = false;
+    if (src) {
+        memcpy(dest, src + offset, size);
+        read_ok = true;
+    }
+    [mbuf release];
+    return read_ok;
 }
 
 void mtl_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset,
@@ -601,8 +690,42 @@ void mtl_buf_copy(pl_gpu gpu, pl_buf dst, size_t dst_offset,
     struct pl_buf_metal *dp = PL_PRIV(dst);
     if (size == 0)
         return;
-    if (!sp->buf || !dp->buf || !p->pending_cb) {
-        PL_ERR(gpu, "Metal: buffer copy without resources/command buffer");
+    if (!sp->buf || !dp->buf) {
+        PL_ERR(gpu, "Metal: buffer copy without resources");
+        mtl_mark_failed(p);
+        return;
+    }
+
+    // Metal buffer blits require 4-byte-aligned offsets and size. Fall back
+    // to a synchronized CPU copy for unaligned byte ranges (both buffers are
+    // shared-storage MTLBuffers in this backend). Keep local MTLBuffer
+    // references across drain_callbacks(), which may destroy the wrappers.
+    if ((size % 4) != 0 || (src_offset % 4) != 0 || (dst_offset % 4) != 0) {
+        if (metal_is_failed(p))
+            return;
+        id<MTLBuffer> sbuf = (__bridge id<MTLBuffer>) sp->buf;
+        id<MTLBuffer> dbuf = (__bridge id<MTLBuffer>) dp->buf;
+        [sbuf retain];
+        [dbuf retain];
+        bool ok = wait_resource(gpu, &sp->last_gen, &sp->committed_gen) &&
+                  wait_resource(gpu, &dp->last_gen, &dp->committed_gen);
+        if (!ok) {
+            [sbuf release];
+            [dbuf release];
+            return;
+        }
+        mtl_drain_callbacks(gpu);
+        const uint8_t *s = (const uint8_t *) sbuf.contents;
+        uint8_t *d = (uint8_t *) dbuf.contents;
+        if (s && d)
+            memcpy(d + dst_offset, s + src_offset, size);
+        [sbuf release];
+        [dbuf release];
+        return;
+    }
+
+    if (!p->pending_cb) {
+        PL_ERR(gpu, "Metal: buffer copy without command buffer");
         mtl_mark_failed(p);
         return;
     }
@@ -1090,61 +1213,237 @@ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
     return ok;
 }
 
+// Deferred host-pointer download state. Completion handlers cannot touch the
+// user pointer, so the GPU blits into a temporary shared buffer and the
+// deferred render-thread callback copies rows into the user pointer.
+struct mtl_download_ptr_ctx {
+    void *buf;              // id<MTLBuffer> (+1 owned)
+    void *ptr;
+    size_t row_bytes;
+    size_t src_row_pitch;
+    size_t src_depth_pitch;
+    size_t dst_row_pitch;
+    size_t dst_depth_pitch;
+    unsigned height;
+    unsigned depth;
+    void (*callback)(void *);
+    void *priv;
+};
+
+static void mtl_download_ptr_finish(void *priv)
+{
+    struct mtl_download_ptr_ctx *ctx = priv;
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>) ctx->buf;
+    const uint8_t *src = (const uint8_t *) buf.contents;
+    uint8_t *dst = (uint8_t *) ctx->ptr;
+    if (src && dst) {
+        for (unsigned z = 0; z < ctx->depth; z++) {
+            for (unsigned y = 0; y < ctx->height; y++) {
+                memcpy(dst + (size_t) z * ctx->dst_depth_pitch +
+                            (size_t) y * ctx->dst_row_pitch,
+                       src + (size_t) z * ctx->src_depth_pitch +
+                            (size_t) y * ctx->src_row_pitch,
+                       ctx->row_bytes);
+            }
+        }
+    }
+    void (*cb)(void *) = ctx->callback;
+    void *user = ctx->priv;
+    if (buf)
+        [buf release];
+    pl_free(ctx);
+    if (cb)
+        cb(user);
+}
+
+static id<MTLBlitCommandEncoder> mtl_begin_blit(pl_gpu gpu,
+                                                id<MTLCommandBuffer> cb,
+                                                pl_timer timer,
+                                                struct mtl_timer_op *op)
+{
+    *op = mtl_timer_op_begin(gpu, timer, MTL_TIMER_OP_BLIT);
+    if (op->mode == MTL_TIMER_SAMPLE_STAGE) {
+        MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor];
+        mtl_timer_op_attach_blit(gpu, op, bpd);
+        return [cb blitCommandEncoderWithDescriptor:bpd];
+    }
+    return [cb blitCommandEncoder];
+}
+
 bool mtl_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params)
 {
-    // Downloads synchronously copy from shared storage after waiting for
-    // pending GPU work; no GPU transfer command is encoded here, so
-    // params->timer is unused (preserving the previous backend behavior).
     mtl_drain_callbacks(gpu);
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
     pl_tex tex = params->tex;
     struct pl_tex_metal *tp = PL_PRIV(tex);
     bool ok = false;
 
     @autoreleasepool {
         id<MTLTexture> mtex = (__bridge id<MTLTexture>) tp->tex;
-        if (!mtex)
+        if (!mtex || metal_is_failed(p))
             return false;
-
-        // Blocking readback must also synchronize with pending work that may
-        // have written this shared texture through an imported/exported alias
-        // (whose generation lives on another pl_tex object).
-        struct pl_gpu_metal *p = PL_PRIV(gpu);
-        uint64_t wait_gen = 0;
-        if (p->pending_work)
-            wait_gen = p->current_gen;
-        else if (p->last_committed_gen &&
-                 !metal_gen_failed(p, p->last_committed_gen))
-            wait_gen = p->last_committed_gen;
-        if (wait_gen &&
-            metal_wait_gen_ex(p, wait_gen, UINT64_MAX) != MTL_WAIT_DONE)
+        if (tp->last_gen == MTL_FAILED_GEN ||
+            metal_gen_failed(p, tp->last_gen))
+        {
             return false;
-        if (!wait_resource(gpu, &tp->last_gen, &tp->committed_gen))
-            return false;
-        mtl_drain_callbacks(gpu);
-
-        uint8_t *dst;
-        if (params->buf) {
-            struct pl_buf_metal *bp = PL_PRIV(params->buf);
-            if (!wait_resource(gpu, &bp->last_gen, &bp->committed_gen))
-                return false;
-            id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>) bp->buf;
-            if (!mbuf)
-                return false;
-            void *contents = mbuf.contents;
-            if (!contents)
-                return false;
-            dst = (uint8_t *) contents + params->buf_offset;
-        } else {
-            dst = (uint8_t *) params->ptr;
         }
-        if (!dst)
-            return false;
 
         int dims = pl_tex_params_dimension(tex->params);
         pl_rect3d rc = params->rc;
         MTLRegion region = mtl_region(rc, dims);
         size_t row_pitch, depth_pitch;
         xfer_pitches(tex, params, dims, &row_pitch, &depth_pitch);
+
+        NSUInteger width = (NSUInteger) pl_rect_w(rc);
+        NSUInteger height = dims >= 2 ? (NSUInteger) pl_rect_h(rc) : 1;
+        NSUInteger depth = dims >= 3 ? (NSUInteger) pl_rect_d(rc) : 1;
+        NSUInteger row_bytes = width * tex->params.format->texel_size;
+
+        if (params->buf) {
+            // Buffer-to-texture transfers are asynchronous by API contract.
+            // Queue the blit and return immediately; same-queue ordering
+            // handles pending writes on both the texture and destination
+            // buffer (including imported/exported texture aliases).
+            struct pl_buf_metal *bp = PL_PRIV(params->buf);
+            id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>) bp->buf;
+            if (!mbuf || bp->last_gen == MTL_FAILED_GEN ||
+                metal_gen_failed(p, bp->last_gen))
+            {
+                return false;
+            }
+            if (!p->pending_cb) {
+                PL_ERR(gpu, "Metal: texture download without command buffer");
+                return false;
+            }
+
+            id<MTLCommandBuffer> cb =
+                (__bridge id<MTLCommandBuffer>) p->pending_cb;
+            struct mtl_timer_op top;
+            id<MTLBlitCommandEncoder> blit =
+                mtl_begin_blit(gpu, cb, params->timer, &top);
+            if (!blit) {
+                mtl_timer_op_cancel(gpu, &top);
+                PL_ERR(gpu, "Metal: failed creating blit encoder for "
+                       "texture download");
+                return false;
+            }
+            mtl_timer_op_sample_blit(&top, blit, false);
+            [blit copyFromTexture:mtex
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:region.origin
+                       sourceSize:MTLSizeMake(width, height, depth)
+                         toBuffer:mbuf
+                destinationOffset:(NSUInteger) params->buf_offset
+           destinationBytesPerRow:(NSUInteger) row_pitch
+         destinationBytesPerImage:(NSUInteger) depth_pitch];
+            mtl_timer_op_sample_blit(&top, blit, true);
+            [blit endEncoding];
+            p->pending_work = true;
+            metal_stamp_tex(p, tex);
+            metal_stamp_buf(p, params->buf);
+            if (params->callback)
+                mtl_callback_add(gpu, params->callback, params->priv);
+            return true;
+        }
+
+        if (params->callback) {
+            // Host-pointer download with a callback is asynchronous: blit
+            // into a temporary shared buffer and copy out once complete.
+            if (!p->pending_cb || !params->ptr) {
+                PL_ERR(gpu, "Metal: async texture download without "
+                       "command buffer/pointer");
+                return false;
+            }
+
+            size_t tight_pitch =
+                PL_ALIGN2((size_t) row_bytes, MTL_STAGE_ALIGNMENT);
+            size_t tight_depth_pitch = tight_pitch * (size_t) height;
+            size_t tmp_size = tight_depth_pitch * (size_t) depth;
+            id<MTLBuffer> tmp = [mtl_device(gpu)
+                newBufferWithLength:PL_MAX(tmp_size, (size_t) 1)
+                            options:MTLResourceStorageModeShared];
+            if (!tmp) {
+                PL_ERR(gpu, "Metal: failed allocating download staging buffer");
+                return false;
+            }
+
+            struct mtl_download_ptr_ctx *ctx =
+                pl_zalloc(NULL, sizeof(*ctx));
+            if (!ctx) {
+                [tmp release];
+                return false;
+            }
+            id<MTLCommandBuffer> cb =
+                (__bridge id<MTLCommandBuffer>) p->pending_cb;
+            struct mtl_timer_op top;
+            id<MTLBlitCommandEncoder> blit =
+                mtl_begin_blit(gpu, cb, params->timer, &top);
+            if (!blit) {
+                mtl_timer_op_cancel(gpu, &top);
+                [tmp release];
+                pl_free(ctx);
+                PL_ERR(gpu, "Metal: failed creating blit encoder for "
+                       "texture download");
+                return false;
+            }
+            mtl_timer_op_sample_blit(&top, blit, false);
+            [blit copyFromTexture:mtex
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:region.origin
+                       sourceSize:MTLSizeMake(width, height, depth)
+                         toBuffer:tmp
+                destinationOffset:0
+           destinationBytesPerRow:(NSUInteger) tight_pitch
+         destinationBytesPerImage:(NSUInteger) tight_depth_pitch];
+            mtl_timer_op_sample_blit(&top, blit, true);
+            [blit endEncoding];
+
+            *ctx = (struct mtl_download_ptr_ctx) {
+                .buf = (__bridge void *) tmp, // owns +1 from newBuffer
+                .ptr = params->ptr,
+                .row_bytes = (size_t) row_bytes,
+                .src_row_pitch = tight_pitch,
+                .src_depth_pitch = tight_depth_pitch,
+                .dst_row_pitch = row_pitch,
+                .dst_depth_pitch = depth_pitch,
+                .height = (unsigned) height,
+                .depth = (unsigned) depth,
+                .callback = params->callback,
+                .priv = params->priv,
+            };
+            p->pending_work = true;
+            metal_stamp_tex(p, tex);
+            mtl_callback_add(gpu, mtl_download_ptr_finish, ctx);
+            return true;
+        }
+
+        // Synchronous host-pointer readback is required by the API contract;
+        // no GPU transfer command is encoded here, so params->timer is unused.
+        uint8_t *dst = (uint8_t *) params->ptr;
+        if (!dst)
+            return false;
+        // Imported/exported textures may be written through an alias whose
+        // generation lives on another pl_tex, so wait for pending work too;
+        // ordinary textures only wait for their own last GPU touch.
+        if (tex->params.import_handle || tex->params.export_handle) {
+            uint64_t wait_gen = 0;
+            if (p->pending_work)
+                wait_gen = p->current_gen;
+            else if (p->last_committed_gen &&
+                     !metal_gen_failed(p, p->last_committed_gen))
+                wait_gen = p->last_committed_gen;
+            if (wait_gen &&
+                metal_wait_gen_ex(p, wait_gen, UINT64_MAX) != MTL_WAIT_DONE)
+                return false;
+        }
+        if (!wait_resource(gpu, &tp->last_gen, &tp->committed_gen))
+            return false;
+        // Keep the texture alive across callback drains, which may destroy
+        // the pl_tex wrapper.
+        [mtex retain];
+        mtl_drain_callbacks(gpu);
 
         if (dims <= 2) {
             [mtex getBytes:dst
@@ -1159,10 +1458,8 @@ bool mtl_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params)
                mipmapLevel:0
                      slice:0];
         }
+        [mtex release];
         ok = true;
-
-        if (params->callback)
-            params->callback(params->priv);
     }
 
     return ok;

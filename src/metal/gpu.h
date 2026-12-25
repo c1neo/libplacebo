@@ -142,6 +142,7 @@ struct pl_gpu_metal {
     void *sync_event;       // id<MTLSharedEvent>   (+1 retained)
     uint64_t current_gen;   // generation of pending_cb (starts at 1)
     uint64_t last_committed_gen; // highest generation actually committed
+    uint64_t detached_commit_gen; // committed gen with no successor CB
     struct mtl_failed_flag *cb_failed; // shared, refcounted failure flag
 
     // Per-command-buffer completion state, used to distinguish recoverable
@@ -171,6 +172,10 @@ struct pl_gpu_metal {
     bool test_hold_cb_success;
     void (*test_wait_cb)(struct pl_gpu_metal *p, void *priv);
     void *test_wait_priv;
+    // Test/diagnostic seams: blocking CPU waits on GPU completion and an
+    // injected failure for the next command-buffer allocation.
+    uint64_t cpu_waits;
+    bool test_fail_next_cb;
 
     // Streaming VBO/IBO buffers for inline vertex/index data.
     struct mtl_stream_buf vbuf, ibuf;
@@ -250,6 +255,11 @@ static inline id<MTLCommandQueue> mtl_queue(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
     return (__bridge id<MTLCommandQueue>) p->queue;
+}
+
+static inline uint64_t metal_cpu_waits(pl_gpu gpu)
+{
+    return ((struct pl_gpu_metal *) PL_PRIV(gpu))->cpu_waits;
 }
 
 // Per-format private: MTL pixel format + vertex format. Attached via PL_PRIV.
@@ -349,6 +359,8 @@ bool    metal_wait_gen(struct pl_gpu_metal *p, uint64_t gen, uint64_t timeout);
 enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
                                        uint64_t timeout);
 bool    metal_gen_failed(const struct pl_gpu_metal *p, uint64_t gen);
+bool    metal_gen_tracked(const struct pl_gpu_metal *p, uint64_t gen);
+bool    metal_resource_busy(struct pl_gpu_metal *p, uint64_t last_gen);
 bool    mtl_gpu_recover(pl_gpu gpu);
 void    mtl_wait_all_committed(struct pl_gpu_metal *p);
 

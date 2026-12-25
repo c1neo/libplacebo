@@ -3366,6 +3366,680 @@ static void metal_callback_tests(pl_gpu gpu)
     printf("metal: deferred buffer-source callbacks + destroy retention ok\n");
 }
 
+static void metal_nonblocking_wait_tests(pl_gpu gpu)
+{
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    enum { W = 4, H = 4, SIZE = W * H * 4 };
+    uint8_t old[SIZE], fresh[SIZE], out[SIZE];
+    for (int i = 0; i < SIZE; i++) {
+        old[i] = (uint8_t) (i * 3 + 1);
+        fresh[i] = (uint8_t) (255 - i * 5);
+    }
+
+    // Writing a buffer that is still used by pending GPU work must not block:
+    // the write is queued after the pending upload, so the texture sees the
+    // old bytes while the buffer subsequently reads back the new bytes.
+    {
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(buf);
+        pl_buf_write(gpu, buf, 0, old, sizeof(old));
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .buf = buf,
+        )));
+
+        uint64_t waits = metal_cpu_waits(gpu);
+        pl_buf_write(gpu, buf, 0, fresh, sizeof(fresh));
+        REQUIRE(metal_cpu_waits(gpu) == waits);
+
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        REQUIRE_MEMEQ(old, out, sizeof(out));
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_buf_read(gpu, buf, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(fresh, out, sizeof(out));
+
+        pl_buf_destroy(gpu, &buf);
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: non-blocking buffer write ordering ok\n");
+    }
+
+    // Odd-sized buffer writes on busy shared buffers fall back to a blocking
+    // direct copy (Metal blits require 4-byte-multiple sizes).
+    {
+        pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_writable = true, .host_readable = true,
+        ));
+        pl_buf other = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_readable = true,
+        ));
+        REQUIRE(buf && other);
+        pl_buf_write(gpu, buf, 0, old, sizeof(old));
+
+        uint8_t expect[SIZE];
+        memcpy(expect, old, sizeof(expect));
+        pl_buf_copy(gpu, other, 0, buf, 0, SIZE); // keep buf busy
+
+        uint64_t waits = metal_cpu_waits(gpu);
+        uint8_t b1 = 0xAB;
+        pl_buf_write(gpu, buf, 4, &b1, 1);
+        expect[4] = b1;
+        REQUIRE(metal_cpu_waits(gpu) > waits);
+
+        uint8_t b3[3] = { 0x11, 0x22, 0x33 };
+        pl_buf_write(gpu, buf, 12, b3, 3);
+        memcpy(expect + 12, b3, 3);
+
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_buf_read(gpu, buf, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(expect, out, sizeof(out));
+        pl_buf_destroy(gpu, &other);
+        pl_buf_destroy(gpu, &buf);
+        printf("metal: busy odd-size buffer writes ok\n");
+    }
+
+    // Host-mapped buffers must always block for prior GPU use and update the
+    // exposed `buf->data` mapping before returning.
+    {
+        pl_buf mapped = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_mapped = true, .host_writable = true,
+        ));
+        pl_buf other = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_readable = true,
+        ));
+        REQUIRE(mapped && other && mapped->data);
+        pl_buf_write(gpu, mapped, 0, old, sizeof(old));
+        REQUIRE_MEMEQ(mapped->data, old, sizeof(old));
+
+        pl_buf_copy(gpu, other, 0, mapped, 0, SIZE); // keep mapped busy
+        static const uint8_t patch[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+        uint64_t waits = metal_cpu_waits(gpu);
+        pl_buf_write(gpu, mapped, 8, patch, sizeof(patch));
+        REQUIRE(metal_cpu_waits(gpu) > waits);
+        REQUIRE_MEMEQ(mapped->data + 8, patch, sizeof(patch));
+        REQUIRE_MEMEQ(mapped->data, old, 8);
+        REQUIRE(!pl_buf_poll(gpu, mapped, 0));
+
+        pl_buf_destroy(gpu, &other);
+        pl_buf_destroy(gpu, &mapped);
+        printf("metal: host-mapped busy write immediate + blocking ok\n");
+    }
+
+    // Non-4-byte-aligned buffer copies fall back safely via shared memory.
+    {
+        pl_buf src = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_writable = true, .host_readable = true,
+        ));
+        pl_buf dst = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(src && dst);
+        pl_buf_write(gpu, src, 0, old, sizeof(old));
+        memset(out, 0, sizeof(out));
+        pl_buf_write(gpu, dst, 0, out, sizeof(out));
+
+        pl_buf_copy(gpu, dst, 4, src, 4, 7); // unaligned size
+        pl_buf_copy(gpu, dst, 20, src, 21, 4); // unaligned offsets
+        uint8_t expect[SIZE];
+        memset(expect, 0, sizeof(expect));
+        memcpy(expect + 4, old + 4, 7);
+        memcpy(expect + 20, old + 21, 4);
+
+        REQUIRE(pl_buf_read(gpu, dst, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(expect, out, sizeof(out));
+        pl_buf_destroy(gpu, &dst);
+        pl_buf_destroy(gpu, &src);
+        printf("metal: unaligned buffer copies ok\n");
+    }
+
+    // Unaligned copy with both buffers busy in the current pending generation.
+    {
+        enum { BS = 64 };
+        pl_buf src = pl_buf_create(gpu, pl_buf_params(
+            .size = BS, .host_writable = true, .host_readable = true,
+        ));
+        pl_buf dst = pl_buf_create(gpu, pl_buf_params(
+            .size = BS, .host_writable = true, .host_readable = true,
+        ));
+        pl_buf pa = pl_buf_create(gpu, pl_buf_params(
+            .size = BS, .host_writable = true,
+        ));
+        pl_buf pb = pl_buf_create(gpu, pl_buf_params(
+            .size = BS, .host_writable = true,
+        ));
+        REQUIRE(src && dst && pa && pb);
+        uint8_t a[BS], b[BS];
+        for (int i = 0; i < BS; i++) {
+            a[i] = (uint8_t) (i * 3 + 7);
+            b[i] = (uint8_t) (0xF0 - i);
+        }
+        pl_buf_write(gpu, pa, 0, a, sizeof(a));
+        pl_buf_write(gpu, pb, 0, b, sizeof(b));
+        pl_buf_copy(gpu, src, 0, pa, 0, BS); // pending write to src
+        pl_buf_copy(gpu, dst, 0, pb, 0, BS); // pending write to dst
+
+        uint64_t waits = metal_cpu_waits(gpu);
+        pl_buf_copy(gpu, dst, 4, src, 8, 7);
+        REQUIRE(metal_cpu_waits(gpu) > waits);
+
+        uint8_t expect[BS];
+        memcpy(expect, b, sizeof(expect));
+        memcpy(expect + 4, a + 8, 7);
+        uint8_t got[BS];
+        REQUIRE(pl_buf_read(gpu, dst, 0, got, sizeof(got)));
+        REQUIRE_MEMEQ(expect, got, sizeof(got));
+        pl_buf_destroy(gpu, &pb);
+        pl_buf_destroy(gpu, &pa);
+        pl_buf_destroy(gpu, &dst);
+        pl_buf_destroy(gpu, &src);
+        printf("metal: unaligned copy with busy current-gen buffers ok\n");
+    }
+
+    // Unaligned copy while both buffers are busy in a prior committed but
+    // still in-flight generation.
+    {
+        enum { BS = 16 * 1024 * 1024 };
+        pl_buf src = pl_buf_create(gpu, pl_buf_params(
+            .size = BS, .host_writable = true,
+        ));
+        pl_buf dst = pl_buf_create(gpu, pl_buf_params(
+            .size = BS, .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(src && dst);
+        uint8_t *a = malloc(BS);
+        REQUIRE(a);
+        for (int i = 0; i < BS; i++)
+            a[i] = (uint8_t) (i * 7 + 3);
+        pl_buf_write(gpu, src, 0, a, BS);
+
+        bool pending = false;
+        for (int attempt = 0; attempt < 4 && !pending; attempt++) {
+            for (int i = 0; i < 3; i++)
+                pl_buf_copy(gpu, dst, 0, src, 0, BS);
+            pl_gpu_flush(gpu);
+            pending = pl_buf_poll(gpu, dst, 0);
+        }
+        REQUIRE(pending);
+
+        uint64_t waits = metal_cpu_waits(gpu);
+        pl_buf_copy(gpu, dst, 4, src, 8, 7);
+        REQUIRE(metal_cpu_waits(gpu) > waits);
+
+        uint8_t expect[32], got[32];
+        for (int i = 0; i < 32; i++)
+            expect[i] = (i >= 4 && i < 11) ? a[(i - 4) + 8] : a[i];
+        REQUIRE(pl_buf_read(gpu, dst, 0, got, sizeof(got)));
+        REQUIRE_MEMEQ(expect, got, sizeof(got));
+
+        free(a);
+        pl_buf_destroy(gpu, &dst);
+        pl_buf_destroy(gpu, &src);
+        printf("metal: unaligned copy with busy prior-gen buffers ok\n");
+    }
+
+    // copy/clear/blit/upload and async buffer downloads never block the CPU.
+    {
+        pl_tex src = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .blit_src = true,
+        ));
+        pl_tex dst = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .renderable = true, .blit_dst = true, .host_readable = true,
+        ));
+        REQUIRE(src && dst);
+        pl_buf b1 = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_writable = true, .host_readable = true,
+        ));
+        pl_buf b2 = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_readable = true,
+        ));
+        pl_buf down = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_readable = true,
+        ));
+        REQUIRE(b1 && b2 && down);
+        pl_buf_write(gpu, b1, 0, fresh, sizeof(fresh));
+
+        uint64_t waits = metal_cpu_waits(gpu);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = src, .ptr = fresh,
+        )));
+        pl_buf_copy(gpu, b2, 0, b1, 0, SIZE);
+        pl_tex_clear(gpu, dst, (float[4]) { 0.0f, 0.0f, 0.0f, 0.0f });
+        pl_tex_blit(gpu, pl_tex_blit_params(.src = src, .dst = dst));
+
+        struct metal_cb_ctx cb = { 0 };
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = dst, .buf = down,
+            .callback = metal_cb_increment, .priv = &cb,
+        )));
+        REQUIRE(metal_cpu_waits(gpu) == waits);
+        REQUIRE(cb.count == 0);
+
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_buf_read(gpu, b2, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(fresh, out, sizeof(out));
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_buf_read(gpu, down, 0, out, sizeof(out)));
+        REQUIRE_MEMEQ(fresh, out, sizeof(out));
+        pl_gpu_finish(gpu);
+        REQUIRE(cb.count == 1);
+
+        pl_buf_destroy(gpu, &down);
+        pl_buf_destroy(gpu, &b2);
+        pl_buf_destroy(gpu, &b1);
+        pl_tex_destroy(gpu, &dst);
+        pl_tex_destroy(gpu, &src);
+        printf("metal: non-blocking copy/clear/blit/upload + "
+               "async download ok\n");
+    }
+
+    // Cross-generation in-flight write: flush commits work touching the
+    // buffer, then writing it again must queue without waiting for that
+    // previous command buffer.
+    {
+        enum { BW = 2048, BH = 2048, BSIZE = BW * BH * 4 };
+        uint8_t *big = malloc(BSIZE);
+        REQUIRE(big);
+        memset(big, 0x11, BSIZE);
+
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = BW, .h = BH, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+            .size = BSIZE, .host_writable = true, .host_readable = true,
+            .uniform = false, .storable = false,
+        ));
+        REQUIRE(tex && buf);
+        pl_buf_write(gpu, buf, 0, big, BSIZE);
+        free(big);
+
+        bool pending = false;
+        for (int attempt = 0; attempt < 4 && !pending; attempt++) {
+            REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+                .tex = tex, .buf = buf,
+            )));
+            pl_gpu_flush(gpu);
+            pending = pl_buf_poll(gpu, buf, 0);
+        }
+        REQUIRE(pending);
+
+        static const uint8_t patch[4] = { 0x22, 0x22, 0x22, 0x22 };
+        uint64_t waits = metal_cpu_waits(gpu);
+        pl_buf_write(gpu, buf, 0, patch, sizeof(patch));
+        REQUIRE(metal_cpu_waits(gpu) == waits);
+
+        uint8_t px[4] = { 0 };
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = px,
+            .rc = { .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 },
+        )));
+        REQUIRE(px[0] == 0x11 && px[1] == 0x11 &&
+                px[2] == 0x11 && px[3] == 0x11);
+
+        uint8_t got[4] = { 0 };
+        REQUIRE(pl_buf_read(gpu, buf, 0, got, sizeof(got)));
+        REQUIRE_MEMEQ(patch, got, sizeof(got));
+
+        pl_buf_destroy(gpu, &buf);
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: cross-generation in-flight buffer write ok\n");
+    }
+
+    // Pointer downloads with a callback are asynchronous and keep timers.
+    {
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = fresh,
+        )));
+        pl_timer timer = pl_timer_create(gpu);
+        REQUIRE(timer);
+        struct metal_cb_ctx cb = { 0 };
+        memset(out, 0, sizeof(out));
+        uint64_t waits = metal_cpu_waits(gpu);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+            .callback = metal_cb_increment, .priv = &cb,
+            .timer = timer,
+        )));
+        REQUIRE(metal_cpu_waits(gpu) == waits);
+        REQUIRE(cb.count == 0);
+        pl_gpu_finish(gpu);
+        REQUIRE(metal_cpu_waits(gpu) > waits);
+        REQUIRE(cb.count == 1);
+        REQUIRE_MEMEQ(fresh, out, sizeof(fresh));
+        REQUIRE(metal_wait_timer(gpu, timer) > 0);
+        pl_timer_destroy(gpu, &timer);
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: async pointer download callback + timer ok\n");
+    }
+
+    // Async pointer download of a 2D sub-rectangle with padded pitch, with the
+    // source texture destroyed before completion and a timer attached.
+    {
+        enum { SW = 8, SH = 8, X0 = 2, Y0 = 3, RW = 4, RH = 3 };
+        enum { RP = RW * 4 + 8, PAD = 16 };
+        uint8_t src[SW * SH * 4];
+        for (int y = 0; y < SH; y++) {
+            for (int x = 0; x < SW; x++) {
+                uint8_t *p = &src[(y * SW + x) * 4];
+                p[0] = (uint8_t) (x * 13 + y);
+                p[1] = (uint8_t) (y * 17 + x * 3);
+                p[2] = (uint8_t) (x ^ (y * 9));
+                p[3] = 255;
+            }
+        }
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = SW, .h = SH, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = src,
+        )));
+
+        uint8_t dst[PAD + RH * RP + PAD];
+        memset(dst, 0xA5, sizeof(dst));
+        uint8_t *out2 = dst + PAD;
+        pl_timer timer = pl_timer_create(gpu);
+        REQUIRE(timer);
+        struct metal_cb_ctx cb = { 0 };
+        uint64_t waits = metal_cpu_waits(gpu);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out2,
+            .rc = { .x0 = X0, .y0 = Y0, .x1 = X0 + RW, .y1 = Y0 + RH },
+            .row_pitch = RP,
+            .callback = metal_cb_increment, .priv = &cb,
+            .timer = timer,
+        )));
+        REQUIRE(metal_cpu_waits(gpu) == waits);
+        REQUIRE(cb.count == 0);
+
+        pl_tex_destroy(gpu, &tex); // texture destruction must not block/wait
+        REQUIRE(metal_cpu_waits(gpu) == waits);
+        pl_gpu_finish(gpu);
+        REQUIRE(cb.count == 1);
+        REQUIRE(metal_wait_timer(gpu, timer) > 0);
+
+        for (int y = 0; y < RH; y++) {
+            for (int x = 0; x < RW; x++) {
+                const uint8_t *e = &src[((Y0 + y) * SW + (X0 + x)) * 4];
+                REQUIRE_MEMEQ(out2 + y * RP + x * 4, e, 4);
+            }
+            for (int b = RW * 4; b < RP; b++)
+                REQUIRE(out2[y * RP + b] == 0xA5);
+        }
+        for (int b = 0; b < PAD; b++) {
+            REQUIRE(dst[b] == 0xA5);
+            REQUIRE(dst[PAD + RH * RP + b] == 0xA5);
+        }
+
+        pl_timer_destroy(gpu, &timer);
+        printf("metal: async pointer subrect/padded download + destroy ok\n");
+    }
+
+    // Async pointer download of a 3D texture with padded row/depth pitches.
+    {
+        enum { DW = 4, DH = 3, DD = 2, RP = DW * 4 + 8, DP = RP * 5 };
+        uint8_t src[DW * DH * DD * 4];
+        for (int z = 0; z < DD; z++) {
+            for (int y = 0; y < DH; y++) {
+                for (int x = 0; x < DW; x++) {
+                    uint8_t *p = &src[((z * DH + y) * DW + x) * 4];
+                    p[0] = (uint8_t) (x * 11 + y * 3 + z);
+                    p[1] = (uint8_t) (y * 7 + z * 19);
+                    p[2] = (uint8_t) (x + y * 5 + z * 23);
+                    p[3] = 255;
+                }
+            }
+        }
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = DW, .h = DH, .d = DD, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = src,
+        )));
+
+        uint8_t dst[DD * DP];
+        memset(dst, 0x5A, sizeof(dst));
+        struct metal_cb_ctx cb = { 0 };
+        uint64_t waits = metal_cpu_waits(gpu);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = dst,
+            .row_pitch = RP, .depth_pitch = DP,
+            .callback = metal_cb_increment, .priv = &cb,
+        )));
+        REQUIRE(metal_cpu_waits(gpu) == waits);
+        pl_gpu_finish(gpu);
+        REQUIRE(cb.count == 1);
+
+        for (int z = 0; z < DD; z++) {
+            for (int y = 0; y < DH; y++) {
+                for (int x = 0; x < DW; x++) {
+                    const uint8_t *e =
+                        &src[((z * DH + y) * DW + x) * 4];
+                    REQUIRE_MEMEQ(dst + z * DP + y * RP + x * 4, e, 4);
+                }
+                for (int b = DW * 4; b < RP; b++)
+                    REQUIRE(dst[z * DP + y * RP + b] == 0x5A);
+            }
+            for (int b = DH * RP; b < DP; b++)
+                REQUIRE(dst[z * DP + b] == 0x5A);
+        }
+
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: async pointer 3D/padded download ok\n");
+    }
+
+    // Synchronous pointer download only waits for this texture, not unrelated
+    // pending GPU work with a newer generation.
+    {
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = fresh,
+        )));
+        pl_gpu_finish(gpu);
+
+        pl_tex other = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .renderable = true, .blit_dst = true,
+        ));
+        REQUIRE(other);
+        pl_tex_clear(gpu, other, (float[4]) { 1.0f, 0.0f, 0.0f, 1.0f });
+
+        memset(out, 0, sizeof(out));
+        uint64_t waits = metal_cpu_waits(gpu);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        REQUIRE(metal_cpu_waits(gpu) == waits);
+        REQUIRE_MEMEQ(fresh, out, sizeof(fresh));
+
+        pl_tex_destroy(gpu, &other);
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: sync download ignores unrelated pending work ok\n");
+    }
+
+    // Destroying resources with pending GPU work does not block, and Metal
+    // retains the destroyed source buffer until its queued upload completes.
+    {
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+            .size = SIZE, .host_writable = true,
+        ));
+        REQUIRE(tex && buf);
+        pl_buf_write(gpu, buf, 0, fresh, sizeof(fresh));
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .buf = buf,
+        )));
+
+        uint64_t waits = metal_cpu_waits(gpu);
+        pl_buf_destroy(gpu, &buf);
+        REQUIRE(metal_cpu_waits(gpu) == waits);
+        pl_gpu_finish(gpu);
+
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        REQUIRE_MEMEQ(fresh, out, sizeof(out));
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: destroy retention + post-finish data validation ok\n");
+    }
+}
+
+struct metal_fail_ctx {
+    int count;
+    void *event; // id<MTLSharedEvent>
+    uint64_t gen;
+    uint64_t signaled_at_cb;
+};
+
+static void metal_fail_cb(void *priv)
+{
+    struct metal_fail_ctx *ctx = priv;
+    ctx->count++;
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) ctx->event;
+    ctx->signaled_at_cb = ev.signaledValue;
+}
+
+static void metal_cmd_buffer_fail_case(pl_log log, bool prior_gen,
+                                       bool use_finish)
+{
+    pl_metal m = pl_metal_create(log, NULL);
+    REQUIRE(m);
+    pl_gpu gpu = m->gpu;
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+    enum { W = 2048, H = 2048, SIZE = W * H * 4 };
+    const size_t count = use_finish ? 1 : 3;
+
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = rgba8,
+        .host_writable = true, .host_readable = true,
+        .renderable = true, .blit_dst = true,
+    ));
+    pl_buf buf = pl_buf_create(gpu, pl_buf_params(
+        .size = SIZE, .host_writable = true,
+    ));
+    REQUIRE(tex && buf);
+
+    if (prior_gen) {
+        // Complete one successful commit first so the failure happens at
+        // generation > 1.
+        pl_tex_clear(gpu, tex, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        pl_gpu_flush(gpu);
+        REQUIRE(!pl_gpu_is_failed(gpu));
+        REQUIRE(p->current_gen == 2);
+    }
+
+    uint8_t *src = malloc(SIZE);
+    REQUIRE(src);
+    memset(src, 0x5A, SIZE);
+    pl_buf_write(gpu, buf, 0, src, SIZE);
+    free(src);
+
+    pl_timer timer = pl_timer_create(gpu);
+    REQUIRE(timer);
+    uint64_t gen = p->current_gen;
+    REQUIRE(gen == (prior_gen ? 2 : 1));
+    struct metal_fail_ctx ctx = { .event = p->sync_event, .gen = gen };
+    for (size_t i = 0; i < count; i++) {
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .buf = buf,
+            .timer = i == 0 ? timer : NULL,
+        )));
+    }
+
+    // Queue an async pointer download in the same committed generation so
+    // its deferred callback validates GPU data after the detached wait.
+    uint8_t out[4] = { 0 };
+    REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+        .tex = tex, .ptr = out,
+        .rc = { .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 },
+        .callback = metal_fail_cb, .priv = &ctx,
+    )));
+
+    p->test_fail_next_cb = true;
+    pl_gpu_flush(gpu); // commits gen, fails to allocate successor CB
+    REQUIRE(pl_gpu_is_failed(gpu));
+    REQUIRE(!p->pending_work);
+    REQUIRE(p->pending_cb == NULL);
+    REQUIRE(!p->test_fail_next_cb);
+    REQUIRE(p->current_gen == gen + 1); // committed gen is now last
+    REQUIRE(p->last_committed_gen == gen);
+    REQUIRE(p->detached_commit_gen == gen);
+
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+    bool need_wait = ev.signaledValue < gen;
+    REQUIRE(metal_resource_busy(p, gen));
+
+    // A write must not touch the busy buffer while the failed state remains.
+    static const uint8_t patch[4] = { 0xAA, 0xBB, 0xCC, 0xDD };
+    pl_buf_write(gpu, buf, 0, patch, sizeof(patch));
+
+    uint64_t waits = metal_cpu_waits(gpu);
+    if (use_finish) {
+        pl_gpu_finish(gpu);
+        REQUIRE(ctx.count == 1);
+        REQUIRE(ctx.signaled_at_cb >= gen);
+        REQUIRE(ev.signaledValue >= gen);
+        if (need_wait)
+            REQUIRE(metal_cpu_waits(gpu) > waits);
+        REQUIRE(metal_wait_timer(gpu, timer) > 0);
+        REQUIRE(out[0] == 0x5A && out[1] == 0x5A &&
+                out[2] == 0x5A && out[3] == 0x5A);
+
+        pl_timer_destroy(gpu, &timer);
+        pl_buf_destroy(gpu, &buf);
+        pl_tex_destroy(gpu, &tex);
+        pl_metal_destroy(&m);
+    } else {
+        // Destroy must itself wait for the detached committed generation
+        // before force-draining callbacks.
+        pl_timer_destroy(gpu, &timer);
+        pl_buf_destroy(gpu, &buf);
+        pl_tex_destroy(gpu, &tex);
+        pl_metal_destroy(&m);
+        REQUIRE(ctx.count == 1);
+        REQUIRE(ctx.signaled_at_cb >= gen);
+        REQUIRE(out[0] == 0x5A && out[1] == 0x5A &&
+                out[2] == 0x5A && out[3] == 0x5A);
+    }
+    printf("metal: injected cmd-buffer failure (%s, gen>1=%d) ok\n",
+           use_finish ? "finish" : "destroy", prior_gen);
+}
+
+static void metal_cmd_buffer_fail_test(pl_log log)
+{
+    metal_cmd_buffer_fail_case(log, false, true);  // gen 1, finish
+    metal_cmd_buffer_fail_case(log, true, false);  // gen 2, destroy
+}
+
 static void metal_callback_destroy_test(pl_log log)
 {
     pl_metal m = pl_metal_create(log, NULL);
@@ -6570,6 +7244,8 @@ int main()
 
     // ---- deferred upload callbacks and resource retention ----
     metal_callback_tests(gpu);
+    metal_nonblocking_wait_tests(gpu);
+    metal_cmd_buffer_fail_test(log);
     metal_callback_destroy_test(log);
 
     // ---- recoverable command-buffer errors and fatal device failure ----

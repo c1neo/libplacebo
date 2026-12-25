@@ -37,6 +37,7 @@ static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
                                      bool simulated_error);
 static void mtl_timers_discard_pending(struct pl_gpu_metal *p);
 static void mtl_wait_pending_timers(struct pl_gpu_metal *p);
+static void mtl_wait_detached_commit(struct pl_gpu_metal *p);
 static void mtl_callback_commit_pending(struct pl_gpu_metal *p,
                                         id<MTLCommandBuffer> cb);
 static void mtl_callbacks_discard_pending(struct pl_gpu_metal *p);
@@ -185,7 +186,7 @@ bool metal_gen_failed(const struct pl_gpu_metal *p, uint64_t gen)
     return false;
 }
 
-static bool mtl_gen_tracked(const struct pl_gpu_metal *p, uint64_t gen)
+bool metal_gen_tracked(const struct pl_gpu_metal *p, uint64_t gen)
 {
     for (size_t i = 0; i < p->num_cb_states; i++) {
         if (p->cb_states[i]->gen == gen)
@@ -472,7 +473,7 @@ static bool mtl_callback_task_ready(struct pl_gpu_metal *p,
     // success/error yet: a later successful generation may advance the event.
     if (metal_gen_failed(p, t->gen))
         return false;
-    if (mtl_gen_tracked(p, t->gen))
+    if (metal_gen_tracked(p, t->gen))
         return false;
     if (p->sync_event) {
         id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
@@ -581,6 +582,7 @@ bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
         p->last_committed_failed = false;
         bool failed = false;
         if (wait) {
+            p->cpu_waits++;
             [cb waitUntilCompleted];
             failed = inject_error ||
                      cb.status == MTLCommandBufferStatusError;
@@ -608,11 +610,21 @@ bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
         }
 
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) p->queue;
-        id<MTLCommandBuffer> next = queue ? [queue commandBuffer] : nil;
+        id<MTLCommandBuffer> next = nil;
+        if (queue && !p->test_fail_next_cb)
+            next = [queue commandBuffer];
+        p->test_fail_next_cb = false;
         if (!next) {
+            // Generation `gen` was committed, but no successor command buffer
+            // could be allocated. Record it as detached so finish/destroy
+            // still wait for the committed work, and advance current_gen so
+            // last_committed_gen and current_gen remain distinguishable.
             mtl_mark_failed(p);
             [cb release];
             p->pending_cb = NULL;
+            p->detached_commit_gen = gen;
+            p->current_gen++;
+            mtl_stage_pool_generation_advanced(p);
             return false;
         }
 
@@ -670,14 +682,14 @@ enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
     mtl_process_cb_errors(p);
     if (metal_gen_failed(p, gen) || metal_is_failed(p))
         return MTL_WAIT_FAILED;
-    if (event.signaledValue >= gen && !mtl_gen_tracked(p, gen))
+    if (event.signaledValue >= gen && !metal_gen_tracked(p, gen))
         return mtl_wait_done(p);
 
     if (gen >= p->current_gen && p->pending_work) {
         metal_advance_cmd_buffer(p, false);
         if (metal_gen_failed(p, gen) || metal_is_failed(p))
             return MTL_WAIT_FAILED;
-        if (event.signaledValue >= gen && !mtl_gen_tracked(p, gen))
+        if (event.signaledValue >= gen && !metal_gen_tracked(p, gen))
             return mtl_wait_done(p);
     }
 
@@ -686,15 +698,20 @@ enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
     // Never trust the event alone while a completion state is still pending;
     // poll completion errors/success and wait in slices.
     uint64_t start = timeout == UINT64_MAX ? 0 : mtl_wait_now_ns();
+    bool counted = false;
     for (;;) {
         mtl_process_cb_errors(p);
         if (metal_gen_failed(p, gen) || metal_is_failed(p))
             return MTL_WAIT_FAILED;
-        bool tracked = mtl_gen_tracked(p, gen);
+        bool tracked = metal_gen_tracked(p, gen);
         if (event.signaledValue >= gen && !tracked)
             return mtl_wait_done(p);
         if (timeout == 0)
             return MTL_WAIT_TIMEOUT;
+        if (!counted) {
+            p->cpu_waits++;
+            counted = true;
+        }
         uint64_t remaining = timeout;
         if (timeout != UINT64_MAX) {
             uint64_t elapsed = mtl_wait_now_ns() - start;
@@ -1086,6 +1103,8 @@ void mtl_gpu_destroy(pl_gpu gpu)
             metal_advance_cmd_buffer(p, true);
         if (!metal_is_failed(p))
             mtl_wait_all_committed(p);
+        else
+            mtl_wait_detached_commit(p);
     }
     mtl_wait_pending_timers(p);
     mtl_drain_callbacks_impl(gpu, true);
@@ -1181,6 +1200,8 @@ void mtl_gpu_finish(pl_gpu gpu)
         metal_advance_cmd_buffer(p, true);
     if (!metal_is_failed(p))
         mtl_wait_all_committed(p);
+    else
+        mtl_wait_detached_commit(p);
     // Metal completion handlers may run asynchronously shortly after the
     // command buffer finishes. pl_gpu_finish() guarantees pending timer
     // results are available, so wait for our timer handler(s) to publish.
@@ -1195,9 +1216,14 @@ static void mtl_wait_pending_timers(struct pl_gpu_metal *p)
 {
     if (!p->cb_failed)
         return;
+    bool counted = false;
     while (atomic_load_explicit(&p->cb_failed->pending_timers,
                                 memory_order_acquire) > 0)
     {
+        if (!counted) {
+            p->cpu_waits++;
+            counted = true;
+        }
         usleep(50);
     }
 }
@@ -1888,6 +1914,34 @@ void mtl_wait_all_committed(struct pl_gpu_metal *p)
         }
     }
     mtl_process_cb_errors(p);
+}
+
+// Wait for a committed generation whose successor command buffer could not
+// be allocated. The GPU is terminally failed, so metal_wait_gen_ex() would
+// refuse to wait, but the committed command buffer still needs to complete
+// before finish/destroy drain callbacks and timers or tear down resources.
+static void mtl_wait_detached_commit(struct pl_gpu_metal *p)
+{
+    uint64_t gen = p->detached_commit_gen;
+    if (!gen)
+        return;
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+    mtl_process_cb_errors(p);
+    bool counted = false;
+    while (ev && !metal_gen_failed(p, gen) && !p->last_committed_failed &&
+           (ev.signaledValue < gen || metal_gen_tracked(p, gen)))
+    {
+        if (!counted) {
+            p->cpu_waits++;
+            counted = true;
+        }
+        if (ev.signaledValue < gen)
+            [ev waitUntilSignaledValue:gen timeoutMS:100];
+        else
+            usleep(50);
+        mtl_process_cb_errors(p);
+    }
+    p->detached_commit_gen = 0;
 }
 
 static pl_timer mtl_timer_create(pl_gpu gpu)
