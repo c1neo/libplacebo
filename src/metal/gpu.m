@@ -34,6 +34,7 @@ static const struct pl_gpu_fns pl_fns_metal;
 static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
                                      id<MTLCommandBuffer> cb);
 static void mtl_timers_discard_pending(struct pl_gpu_metal *p);
+static void mtl_wait_pending_timers(struct pl_gpu_metal *p);
 static void mtl_callback_commit_pending(struct pl_gpu_metal *p,
                                         id<MTLCommandBuffer> cb);
 static void mtl_drain_callbacks_impl(pl_gpu gpu, bool force);
@@ -464,6 +465,7 @@ void mtl_gpu_destroy(pl_gpu gpu)
         else if (p->current_gen > 1)
             metal_wait_gen(p, p->current_gen - 1, UINT64_MAX);
     }
+    mtl_wait_pending_timers(p);
     mtl_drain_callbacks_impl(gpu, true);
 
     // Invalidate live wrapper caches and release unpinned cached wrappers.
@@ -489,11 +491,24 @@ void mtl_gpu_destroy(pl_gpu gpu)
     pl_free(p->pending_timers);
     p->pending_timers = NULL;
     p->cap_pending_timers = 0;
+    pl_free(p->timer_segments);
+    p->timer_segments = NULL;
+    p->cap_timer_segments = 0;
+    for (unsigned i = 0; i < p->num_timer_pool_buffers; i++) {
+        if (p->timer_pool_buffers[i]) {
+            [(__bridge id<MTLCounterSampleBuffer>)
+                p->timer_pool_buffers[i] release];
+            p->timer_pool_buffers[i] = NULL;
+        }
+    }
+    p->num_timer_pool_buffers = 0;
     pl_free(p->cb_callbacks);
     p->cb_callbacks = NULL;
     p->cap_cb_callbacks = 0;
     mtl_stage_pool_destroy(p);
 
+    if (p->timer_counter_set)
+        [(__bridge id<MTLCounterSet>) p->timer_counter_set release];
     if (p->pending_cb)
         [(__bridge id<MTLCommandBuffer>) p->pending_cb release];
     if (p->sync_event)
@@ -525,14 +540,19 @@ void mtl_gpu_finish(pl_gpu gpu)
     // Metal completion handlers may run asynchronously shortly after the
     // command buffer finishes. pl_gpu_finish() guarantees pending timer
     // results are available, so wait for our timer handler(s) to publish.
-    if (p->cb_failed) {
-        while (atomic_load_explicit(&p->cb_failed->pending_timers,
-                                    memory_order_acquire) > 0)
-        {
-            usleep(50);
-        }
-    }
+    mtl_wait_pending_timers(p);
     mtl_drain_callbacks(gpu);
+}
+
+static void mtl_wait_pending_timers(struct pl_gpu_metal *p)
+{
+    if (!p->cb_failed)
+        return;
+    while (atomic_load_explicit(&p->cb_failed->pending_timers,
+                                memory_order_acquire) > 0)
+    {
+        usleep(50);
+    }
 }
 
 void mtl_gpu_flush(pl_gpu gpu)
@@ -546,21 +566,34 @@ void mtl_gpu_flush(pl_gpu gpu)
 
 // ---- GPU timers ----------------------------------------------------------
 //
-// Metal exposes per-command-buffer GPU timestamps (GPUStartTime/GPUEndTime, in
-// seconds) once the buffer has completed. Because libplacebo batches all
-// passes/blits/MetalFX work of a frame into a single pending command buffer,
-// every timer registered for that command buffer reports the frame's total
-// GPU time. This is intentional: it preserves batching while providing an
-// objective total-frame GPU timing sample (splitting into one command buffer
-// per pass would serialize the GPU and regress performance).
+// Each timed pass/upload can be bracketed by Metal hardware timestamp counter
+// samples to report its own GPU duration. Two sampling paths are supported:
 //
-// A timer may be registered at most once per pending command buffer. Samples
-// are published by a command buffer completion handler into a small ring and
-// consumed by mtl_timer_query() (0 means no sample ready yet). The completion
-// handler owns references to the timer objects, so timers can be destroyed
-// while their command buffer is still in flight.
+//  - Stage-boundary sampling (Apple Silicon and newer devices): attach the
+//    sample buffer to the render/compute/blit pass descriptor and let Metal
+//    take start/end timestamps at encoder stage boundaries.
+//  - Encoder-boundary sampling (devices advertising draw/dispatch/blit
+//    boundary support): call sampleCountersInBuffer:atSampleIndex:...
+//    around the encoded operation.
+//
+// If timestamp counters/sample buffers are unavailable or an operation cannot
+// be sampled, the timer falls back to the original whole-command-buffer
+// GPUStartTime/GPUEndTime timing. Samples are allocated per pending command
+// buffer generation in shared-storage counter sample buffers, resolved in the
+// command buffer completion handler, and published into each timer's ring.
+// Completed buffers are recycled through a small bounded pool so steady-state
+// timed frames avoid per-command-buffer allocation; unbounded/overlapping
+// generations retain additional buffers until completion. No sample state
+// crosses between command buffers. A timer may be registered at most once per
+// pending command buffer (the first timed operation wins); completion handlers
+// retain timer references so timers may be destroyed while their command
+// buffer is still in flight. Cost when no timers are attached is only a cheap
+// token begin/check plus (for stage mode) pass-descriptor attachment; no
+// sample buffers are allocated, and stage-boundary mode adds no in-encoder
+// sample commands or barriers.
 
 #define MTL_TIMER_RING 8
+#define MTL_TIMER_SEGMENT_SAMPLES 256
 
 struct pl_timer_t {
     atomic_flag lock;
@@ -572,9 +605,25 @@ struct pl_timer_t {
     uint64_t registered_gen; // pending_cb generation already registered for
 };
 
+struct mtl_timer_segment {
+    void *sample_buffer; // id<MTLCounterSampleBuffer> (+1 owned)
+    unsigned used;       // sample indices reserved; only grows per generation
+    unsigned capacity;
+    uint64_t gen;        // pending_cb generation that filled this segment
+};
+
+struct mtl_timer_entry {
+    struct pl_timer_t *timer; // retained until completion/cancel
+    unsigned segment;         // index into the batch's segments
+    unsigned start_index;     // start timestamp; end is start_index + 1
+    bool sampled;             // false => whole-command-buffer fallback
+};
+
 struct mtl_timer_batch {
-    struct pl_timer_t **timers;
+    struct mtl_timer_entry *entries;
     size_t count;
+    struct mtl_timer_segment *segments;
+    size_t num_segments;
 };
 
 static inline void mtl_timer_lock(struct pl_timer_t *t)
@@ -615,19 +664,95 @@ static void mtl_timer_publish(struct pl_timer_t *t, uint64_t sample)
     mtl_timer_unlock(t);
 }
 
+static void mtl_timer_pool_lock(struct pl_gpu_metal *p)
+{
+    while (atomic_flag_test_and_set_explicit(&p->timer_pool_lock,
+                                             memory_order_acquire))
+        ;
+}
+
+static void mtl_timer_pool_unlock(struct pl_gpu_metal *p)
+{
+    atomic_flag_clear_explicit(&p->timer_pool_lock, memory_order_release);
+}
+
+static void *mtl_timer_pool_take(struct pl_gpu_metal *p)
+{
+    void *buf = NULL;
+    mtl_timer_pool_lock(p);
+    if (p->num_timer_pool_buffers)
+        buf = p->timer_pool_buffers[--p->num_timer_pool_buffers];
+    mtl_timer_pool_unlock(p);
+    return buf;
+}
+
+static void mtl_timer_pool_put(struct pl_gpu_metal *p, void *sample_buffer)
+{
+    bool stored = false;
+    mtl_timer_pool_lock(p);
+    if (p->num_timer_pool_buffers < MTL_TIMER_POOL_MAX) {
+        p->timer_pool_buffers[p->num_timer_pool_buffers++] = sample_buffer;
+        stored = true;
+    }
+    mtl_timer_pool_unlock(p);
+    if (!stored) {
+        [(__bridge id<MTLCounterSampleBuffer>) sample_buffer release];
+    }
+}
+
+static void mtl_timer_return_segments(struct pl_gpu_metal *p,
+                                      struct mtl_timer_segment *segments,
+                                      size_t num_segments)
+{
+    for (size_t i = 0; i < num_segments; i++) {
+        if (segments[i].sample_buffer) {
+            mtl_timer_pool_put(p, segments[i].sample_buffer);
+            segments[i].sample_buffer = NULL;
+        }
+    }
+}
+
+static void mtl_timers_discard_pending(struct pl_gpu_metal *p)
+{
+    for (size_t i = 0; i < p->num_pending_timers; i++) {
+        struct pl_timer_t *t = p->pending_timers[i].timer;
+        if (t) {
+            t->registered_gen = 0;
+            mtl_timer_release(t);
+        }
+    }
+    p->num_pending_timers = 0;
+    mtl_timer_return_segments(p, p->timer_segments, p->num_timer_segments);
+    p->num_timer_segments = 0;
+}
+
+static uint64_t mtl_timer_whole_buffer_ns(id<MTLCommandBuffer> c)
+{
+    CFTimeInterval elapsed = c.GPUEndTime - c.GPUStartTime;
+    uint64_t ns = elapsed > 0 ? (uint64_t) (elapsed * 1e9) : 1;
+    return ns ? ns : 1;
+}
+
 static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
                                      id<MTLCommandBuffer> cb)
 {
     size_t count = p->num_pending_timers;
-    p->num_pending_timers = 0;
-    if (!count)
+    size_t num_segments = p->num_timer_segments;
+    if (!count && !num_segments)
         return;
 
     struct mtl_timer_batch *batch = pl_alloc(NULL, sizeof(*batch));
+    batch->entries = p->pending_timers;
     batch->count = count;
-    batch->timers = pl_alloc(NULL, count * sizeof(*batch->timers));
-    memcpy(batch->timers, p->pending_timers,
-           count * sizeof(*batch->timers));
+    batch->segments = p->timer_segments;
+    batch->num_segments = num_segments;
+
+    // Ownership moves to the completion handler; reset pending state so the
+    // next command buffer generation starts with fresh sample indices.
+    p->pending_timers = NULL;
+    p->num_pending_timers = p->cap_pending_timers = 0;
+    p->timer_segments = NULL;
+    p->num_timer_segments = p->cap_timer_segments = 0;
 
     struct mtl_failed_flag *flag = p->cb_failed;
     if (flag) {
@@ -636,16 +761,74 @@ static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
                                   memory_order_release);
     }
 
+    // The handler also recycles sample buffers into `p`; gpu destruction and
+    // finish wait for pending_timers before tearing down the gpu.
     [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
-        CFTimeInterval elapsed = c.GPUEndTime - c.GPUStartTime;
-        uint64_t ns = elapsed > 0 ? (uint64_t) (elapsed * 1e9) : 1;
-        if (!ns)
-            ns = 1;
-        for (size_t i = 0; i < batch->count; i++) {
-            mtl_timer_publish(batch->timers[i], ns);
-            mtl_timer_release(batch->timers[i]);
+        @autoreleasepool {
+            uint64_t whole_ns = mtl_timer_whole_buffer_ns(c);
+            bool failed = c.status == MTLCommandBufferStatusError;
+
+            NSData **resolved = NULL;
+            if (!failed && batch->count && batch->num_segments) {
+                resolved = pl_calloc(NULL, batch->num_segments,
+                                     sizeof(*resolved));
+            }
+            for (size_t s = 0; s < batch->num_segments; s++) {
+                struct mtl_timer_segment *seg = &batch->segments[s];
+                if (failed || !resolved || !seg->sample_buffer || !seg->used)
+                    continue;
+                id<MTLCounterSampleBuffer> sb =
+                    (__bridge id<MTLCounterSampleBuffer>) seg->sample_buffer;
+                NSData *data = [sb resolveCounterRange:
+                    NSMakeRange(0, (NSUInteger) seg->used)];
+                NSUInteger need = (NSUInteger) seg->used *
+                                  sizeof(MTLCounterResultTimestamp);
+                if (data && data.length >= need)
+                    resolved[s] = data;
+            }
+
+            for (size_t i = 0; i < batch->count; i++) {
+                struct mtl_timer_entry *e = &batch->entries[i];
+                uint64_t sample = 0;
+                if (e->sampled && !failed && resolved &&
+                    e->segment < batch->num_segments &&
+                    resolved[e->segment] &&
+                    e->start_index + 1 <
+                        batch->segments[e->segment].used)
+                {
+                    const uint8_t *bytes = resolved[e->segment].bytes;
+                    MTLCounterResultTimestamp t0, t1;
+                    memcpy(&t0, bytes +
+                        e->start_index * sizeof(MTLCounterResultTimestamp),
+                        sizeof(t0));
+                    memcpy(&t1, bytes +
+                        (e->start_index + 1) *
+                            sizeof(MTLCounterResultTimestamp),
+                        sizeof(t1));
+                    if (t0.timestamp != MTLCounterErrorValue &&
+                        t1.timestamp != MTLCounterErrorValue &&
+                        t1.timestamp >= t0.timestamp)
+                    {
+                        // MTLCommonCounterSetTimestamp samples resolve in
+                        // nanoseconds on macOS, matching GPUEndTime/GPUStartTime
+                        // and sampleTimestamps:gpuTimestamp:. No tick-frequency
+                        // conversion is applied (MTL4 queryTimestampFrequency
+                        // describes MTL4CounterHeap timestamps, not these).
+                        uint64_t delta = t1.timestamp - t0.timestamp;
+                        sample = delta ? delta : 1;
+                    }
+                }
+                if (!sample)
+                    sample = whole_ns; // fallback/unresolved sample
+                mtl_timer_publish(e->timer, sample);
+                mtl_timer_release(e->timer);
+            }
+            pl_free(resolved);
         }
-        pl_free(batch->timers);
+
+        mtl_timer_return_segments(p, batch->segments, batch->num_segments);
+        pl_free(batch->segments);
+        pl_free(batch->entries);
         pl_free(batch);
         if (flag) {
             atomic_fetch_sub_explicit(&flag->pending_timers, 1,
@@ -655,11 +838,290 @@ static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
     }];
 }
 
-static void mtl_timers_discard_pending(struct pl_gpu_metal *p)
+static bool mtl_timer_segment_create(pl_gpu gpu)
 {
-    for (size_t i = 0; i < p->num_pending_timers; i++)
-        mtl_timer_release(p->pending_timers[i]);
-    p->num_pending_timers = 0;
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    if (!p->timer_counter_set)
+        return false;
+
+    void *sample_buffer = mtl_timer_pool_take(p);
+    if (!sample_buffer) {
+        @autoreleasepool {
+            MTLCounterSampleBufferDescriptor *desc =
+                [[MTLCounterSampleBufferDescriptor alloc] init];
+            if (!desc)
+                return false;
+            desc.counterSet =
+                (__bridge id<MTLCounterSet>) p->timer_counter_set;
+            desc.storageMode = MTLStorageModeShared;
+            desc.sampleCount = MTL_TIMER_SEGMENT_SAMPLES;
+
+            NSError *err = nil;
+            id<MTLCounterSampleBuffer> sb =
+                [mtl_device(gpu) newCounterSampleBufferWithDescriptor:desc
+                                                              error:&err];
+            [desc release];
+            if (!sb) {
+                PL_WARN(p, "Metal: failed creating GPU timer sample buffer "
+                        "(%s); falling back to whole-command-buffer timing",
+                        err.localizedDescription ?
+                        err.localizedDescription.UTF8String : "unknown error");
+                return false;
+            }
+            sample_buffer = (__bridge void *) sb; // owns +1
+        }
+    }
+
+    if (p->num_timer_segments == p->cap_timer_segments) {
+        size_t newcap = p->cap_timer_segments ?
+                        p->cap_timer_segments * 2 : 4;
+        p->timer_segments = pl_realloc(NULL, p->timer_segments,
+            newcap * sizeof(*p->timer_segments));
+        p->cap_timer_segments = newcap;
+    }
+    p->timer_segments[p->num_timer_segments++] =
+        (struct mtl_timer_segment) {
+            .sample_buffer = sample_buffer,
+            .used = 0,
+            .capacity = MTL_TIMER_SEGMENT_SAMPLES,
+            .gen = p->current_gen,
+        };
+    return true;
+}
+
+static bool mtl_timer_reserve_pair(pl_gpu gpu, unsigned *out_segment,
+                                   unsigned *out_start,
+                                   void **out_sample_buffer)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    struct mtl_timer_segment *seg = NULL;
+    if (p->num_timer_segments) {
+        seg = &p->timer_segments[p->num_timer_segments - 1];
+        if (seg->gen != p->current_gen)
+            seg = NULL;
+    }
+    if (!seg || seg->used + 2 > seg->capacity) {
+        if (!mtl_timer_segment_create(gpu)) {
+            p->timer_sampling_failed = true;
+            return false;
+        }
+        seg = &p->timer_segments[p->num_timer_segments - 1];
+    }
+
+    *out_segment = (unsigned) (p->num_timer_segments - 1);
+    *out_start = seg->used;
+    seg->used += 2;
+    *out_sample_buffer = seg->sample_buffer;
+    return true;
+}
+
+static bool mtl_timer_sampling_supported(struct pl_gpu_metal *p,
+                                         enum mtl_timer_op_kind kind,
+                                         bool *out_stage)
+{
+    if (p->timer_sampling_failed || p->timer_force_fallback ||
+        !p->timer_counter_set)
+    {
+        return false;
+    }
+    if (p->timer_stage_sampling) {
+        *out_stage = true;
+        return true;
+    }
+    bool encoder = false;
+    switch (kind) {
+    case MTL_TIMER_OP_RENDER:   encoder = p->timer_draw_sampling; break;
+    case MTL_TIMER_OP_COMPUTE:  encoder = p->timer_dispatch_sampling; break;
+    case MTL_TIMER_OP_BLIT:     encoder = p->timer_blit_sampling; break;
+    }
+    *out_stage = false;
+    return encoder;
+}
+
+bool mtl_timer_per_pass_supported(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    bool stage = false;
+    return mtl_timer_sampling_supported(p, MTL_TIMER_OP_RENDER, &stage);
+}
+
+void mtl_timer_force_fallback(pl_gpu gpu, bool force)
+{
+    if (!gpu)
+        return;
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    // Test override only: do not touch the permanent failure latch, so a
+    // later force=false cannot resurrect sampling after allocation failed.
+    p->timer_force_fallback = force;
+}
+
+struct mtl_timer_op mtl_timer_op_begin(pl_gpu gpu, pl_timer timer,
+                                       enum mtl_timer_op_kind kind)
+{
+    struct mtl_timer_op op = {0};
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    if (!timer || !p->pending_cb)
+        return op;
+
+    // A timer may be registered at most once per pending command buffer.
+    if (timer->registered_gen == p->current_gen)
+        return op;
+
+    bool stage = false;
+    bool sampled = mtl_timer_sampling_supported(p, kind, &stage);
+    unsigned segment = 0, start = 0;
+    void *sample_buffer = NULL;
+    if (sampled) {
+        if (!mtl_timer_reserve_pair(gpu, &segment, &start,
+                                    &sample_buffer))
+        {
+            sampled = false;
+            stage = false;
+        }
+    }
+
+    if (p->num_pending_timers == p->cap_pending_timers) {
+        size_t newcap = p->cap_pending_timers ? p->cap_pending_timers * 2 : 16;
+        p->pending_timers = pl_realloc(NULL, p->pending_timers,
+            newcap * sizeof(*p->pending_timers));
+        p->cap_pending_timers = newcap;
+    }
+    size_t idx = p->num_pending_timers++;
+    p->pending_timers[idx] = (struct mtl_timer_entry) {
+        .timer = timer,
+        .segment = segment,
+        .start_index = start,
+        .sampled = sampled,
+    };
+    mtl_timer_retain(timer);
+    timer->registered_gen = p->current_gen;
+
+    op.timer = timer;
+    op.registered = true;
+    op.entry_index = (unsigned) idx;
+    op.mode = sampled
+            ? (stage ? MTL_TIMER_SAMPLE_STAGE : MTL_TIMER_SAMPLE_ENCODER)
+            : MTL_TIMER_SAMPLE_NONE;
+    if (sampled) {
+        op.sample_buffer = sample_buffer;
+        op.start_index = start;
+        op.end_index = start + 1;
+    }
+    return op;
+}
+
+void mtl_timer_op_cancel(pl_gpu gpu, struct mtl_timer_op *op)
+{
+    if (!op || !op->registered)
+        return;
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    // Operations cancel their own freshly opened registration before encoding
+    // any other operation, so it is always the most recent pending entry.
+    if (op->entry_index + 1 == p->num_pending_timers &&
+        p->pending_timers[op->entry_index].timer == op->timer)
+    {
+        struct mtl_timer_entry *e = &p->pending_timers[op->entry_index];
+        // Never reuse reserved sample indices here: an encoder/descriptor may
+        // already reference them even though this operation failed. Leaving
+        // the pair consumed (wasted) is safe and avoids index corruption.
+        e->timer->registered_gen = 0;
+        mtl_timer_release(e->timer);
+        p->num_pending_timers--;
+    }
+    op->registered = false;
+    op->sample_buffer = NULL;
+    op->mode = MTL_TIMER_SAMPLE_NONE;
+}
+
+bool mtl_timer_op_attach_render(pl_gpu gpu, const struct mtl_timer_op *op,
+                                MTLRenderPassDescriptor *rpd)
+{
+    (void) gpu;
+    if (!op || op->mode != MTL_TIMER_SAMPLE_STAGE || !op->sample_buffer)
+        return false;
+    if (@available(macOS 11.0, *)) {
+        MTLRenderPassSampleBufferAttachmentDescriptor *sa =
+            rpd.sampleBufferAttachments[0];
+        sa.sampleBuffer =
+            (__bridge id<MTLCounterSampleBuffer>) op->sample_buffer;
+        sa.startOfVertexSampleIndex = op->start_index;
+        sa.endOfVertexSampleIndex = MTLCounterDontSample;
+        sa.startOfFragmentSampleIndex = MTLCounterDontSample;
+        sa.endOfFragmentSampleIndex = op->end_index;
+        return true;
+    }
+    return false;
+}
+
+bool mtl_timer_op_attach_compute(pl_gpu gpu, const struct mtl_timer_op *op,
+                                 MTLComputePassDescriptor *cpd)
+{
+    (void) gpu;
+    if (!op || op->mode != MTL_TIMER_SAMPLE_STAGE || !op->sample_buffer)
+        return false;
+    if (@available(macOS 11.0, *)) {
+        MTLComputePassSampleBufferAttachmentDescriptor *sa =
+            cpd.sampleBufferAttachments[0];
+        sa.sampleBuffer =
+            (__bridge id<MTLCounterSampleBuffer>) op->sample_buffer;
+        sa.startOfEncoderSampleIndex = op->start_index;
+        sa.endOfEncoderSampleIndex = op->end_index;
+        return true;
+    }
+    return false;
+}
+
+bool mtl_timer_op_attach_blit(pl_gpu gpu, const struct mtl_timer_op *op,
+                              MTLBlitPassDescriptor *bpd)
+{
+    (void) gpu;
+    if (!op || op->mode != MTL_TIMER_SAMPLE_STAGE || !op->sample_buffer)
+        return false;
+    if (@available(macOS 11.0, *)) {
+        MTLBlitPassSampleBufferAttachmentDescriptor *sa =
+            bpd.sampleBufferAttachments[0];
+        sa.sampleBuffer =
+            (__bridge id<MTLCounterSampleBuffer>) op->sample_buffer;
+        sa.startOfEncoderSampleIndex = op->start_index;
+        sa.endOfEncoderSampleIndex = op->end_index;
+        return true;
+    }
+    return false;
+}
+
+void mtl_timer_op_sample_render(const struct mtl_timer_op *op,
+                                id<MTLRenderCommandEncoder> enc, bool end)
+{
+    if (!op || op->mode != MTL_TIMER_SAMPLE_ENCODER || !op->sample_buffer)
+        return;
+    // Only the end sample needs a barrier to order it after the operation;
+    // the start sample has no prior work in this encoder.
+    [enc sampleCountersInBuffer:
+        (__bridge id<MTLCounterSampleBuffer>) op->sample_buffer
+                  atSampleIndex:end ? op->end_index : op->start_index
+                    withBarrier:(end ? YES : NO)];
+}
+
+void mtl_timer_op_sample_compute(const struct mtl_timer_op *op,
+                                 id<MTLComputeCommandEncoder> enc, bool end)
+{
+    if (!op || op->mode != MTL_TIMER_SAMPLE_ENCODER || !op->sample_buffer)
+        return;
+    [enc sampleCountersInBuffer:
+        (__bridge id<MTLCounterSampleBuffer>) op->sample_buffer
+                  atSampleIndex:end ? op->end_index : op->start_index
+                    withBarrier:(end ? YES : NO)];
+}
+
+void mtl_timer_op_sample_blit(const struct mtl_timer_op *op,
+                              id<MTLBlitCommandEncoder> enc, bool end)
+{
+    if (!op || op->mode != MTL_TIMER_SAMPLE_ENCODER || !op->sample_buffer)
+        return;
+    [enc sampleCountersInBuffer:
+        (__bridge id<MTLCounterSampleBuffer>) op->sample_buffer
+                  atSampleIndex:end ? op->end_index : op->start_index
+                    withBarrier:(end ? YES : NO)];
 }
 
 static pl_timer mtl_timer_create(pl_gpu gpu)
@@ -693,29 +1155,6 @@ static uint64_t mtl_timer_query(pl_gpu gpu, pl_timer t)
     }
     mtl_timer_unlock(t);
     return sample;
-}
-
-void mtl_timer_begin(pl_gpu gpu, pl_timer timer)
-{
-    struct pl_gpu_metal *p = PL_PRIV(gpu);
-    if (!timer || !p->pending_cb)
-        return;
-
-    // All work in one pending command buffer shares the same GPU timing;
-    // don't duplicate samples if a timer is reused within the same batch.
-    if (timer->registered_gen == p->current_gen)
-        return;
-
-    if (p->num_pending_timers == p->cap_pending_timers) {
-        size_t newcap = p->cap_pending_timers ? p->cap_pending_timers * 2 : 16;
-        p->pending_timers = pl_realloc(NULL, p->pending_timers,
-                                       newcap * sizeof(*p->pending_timers));
-        p->cap_pending_timers = newcap;
-    }
-
-    mtl_timer_retain(timer);
-    p->pending_timers[p->num_pending_timers++] = timer;
-    timer->registered_gen = p->current_gen;
 }
 
 // ---- vtable + creation ----------------------------------------------------
@@ -778,6 +1217,7 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
         struct pl_gpu_metal *p = PL_PRIV(gpu);
         p->impl = pl_fns_metal;
         p->log = log;
+        atomic_flag_clear(&p->timer_pool_lock);
 
         [dev retain]; // gpu owns its own reference
         p->device = (__bridge void *) dev;
@@ -805,6 +1245,39 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
             goto error;
         }
         p->sync_event = (__bridge void *) event;
+
+        // Resolve timestamp counter sampling capabilities once. Unsupported
+        // devices simply leave all flags false and use whole-frame timers.
+        if (@available(macOS 10.15, *)) {
+            id<MTLCounterSet> ts = nil;
+            for (id<MTLCounterSet> cs in dev.counterSets) {
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+                    ts = cs;
+                    break;
+                }
+            }
+            if (ts) {
+                bool any = false;
+                if (@available(macOS 11.0, *)) {
+                    p->timer_stage_sampling = [dev supportsCounterSampling:
+                        MTLCounterSamplingPointAtStageBoundary];
+                    p->timer_draw_sampling = [dev supportsCounterSampling:
+                        MTLCounterSamplingPointAtDrawBoundary];
+                    p->timer_dispatch_sampling = [dev supportsCounterSampling:
+                        MTLCounterSamplingPointAtDispatchBoundary];
+                    p->timer_blit_sampling = [dev supportsCounterSampling:
+                        MTLCounterSamplingPointAtBlitBoundary];
+                    any = p->timer_stage_sampling ||
+                          p->timer_draw_sampling ||
+                          p->timer_dispatch_sampling ||
+                          p->timer_blit_sampling;
+                }
+                if (any) {
+                    [ts retain];
+                    p->timer_counter_set = (__bridge void *) ts;
+                }
+            }
+        }
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         if (!cb) {

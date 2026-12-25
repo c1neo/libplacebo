@@ -65,6 +65,11 @@ struct pl_timer_t;
 struct mtl_callback_task;
 struct mtl_tex_cache_entry;
 struct pl_metal_tex_cache_t;
+struct mtl_timer_entry;
+struct mtl_timer_segment;
+
+// Bounded pool of completed counter sample buffers (see gpu.m).
+#define MTL_TIMER_POOL_MAX 4
 
 struct pl_gpu_metal {
     struct pl_gpu_fns impl;
@@ -89,11 +94,37 @@ struct pl_gpu_metal {
     // Streaming VBO/IBO buffers for inline vertex/index data.
     struct mtl_stream_buf vbuf, ibuf;
 
-    // Timers used by the current pending_cb. Transferred to a completion
-    // handler when the command buffer is committed.
-    struct pl_timer_t **pending_timers;
+    // Optional per-pass GPU timing via Metal hardware timestamp counters.
+    // Counter set/capabilities are resolved once at creation; sample buffers
+    // are allocated per pending command-buffer generation when needed and
+    // completed buffers are recycled through a small bounded pool. When
+    // unsupported (or sampling fails), timers fall back to whole-command-buffer
+    // time.
+    void *timer_counter_set;      // id<MTLCounterSet> (+1 retained)
+    bool timer_stage_sampling;    // pass-descriptor stage boundary sampling
+    bool timer_draw_sampling;     // encoder draw boundary sampling (render)
+    bool timer_dispatch_sampling; // encoder dispatch boundary (compute)
+    bool timer_blit_sampling;     // encoder blit boundary sampling
+    bool timer_sampling_failed;   // permanent latch after allocation failure
+    bool timer_force_fallback;    // test-only override; never clears failure
+
+    // Completed sample buffers recycled across command-buffer generations.
+    // Completion handlers return buffers here after resolving them; the lock
+    // protects concurrent handler/render-thread access.
+    atomic_flag timer_pool_lock;
+    void *timer_pool_buffers[MTL_TIMER_POOL_MAX];
+    unsigned num_timer_pool_buffers;
+
+    // Timers used by the current pending_cb, plus the counter sample-buffer
+    // segments filled while encoding that command buffer. Both are
+    // transferred to a completion handler when the command buffer is
+    // committed.
+    struct mtl_timer_entry *pending_timers;
     size_t num_pending_timers;
     size_t cap_pending_timers;
+    struct mtl_timer_segment *timer_segments;
+    size_t num_timer_segments;
+    size_t cap_timer_segments;
 
     // Deferred asynchronous upload callbacks. Only the render thread mutates
     // the list; completion handlers just mark their tasks ready.
@@ -241,8 +272,54 @@ void    mtl_pass_run(pl_gpu, const struct pl_pass_run_params *);
 void    mtl_gpu_finish(pl_gpu);
 void    mtl_gpu_flush(pl_gpu);
 
-// Register a timer to sample the pending command buffer's GPU time (gpu.m).
-void    mtl_timer_begin(pl_gpu gpu, pl_timer timer);
+// Per-operation GPU timer registration (gpu.m). `begin` reserves timestamp
+// sample indices (or marks a whole-command-buffer fallback entry) and returns
+// a token used to attach/sample the encoder; failures cancel registration.
+// The first timed operation for a timer in a pending command buffer owns its
+// sample; reusing the same timer again in the same batch is a no-op.
+enum mtl_timer_op_kind {
+    MTL_TIMER_OP_RENDER = 0,
+    MTL_TIMER_OP_COMPUTE,
+    MTL_TIMER_OP_BLIT,
+};
+
+enum mtl_timer_sample_mode {
+    MTL_TIMER_SAMPLE_NONE = 0, // whole-command-buffer timing fallback
+    MTL_TIMER_SAMPLE_STAGE,    // pass-descriptor stage-boundary samples
+    MTL_TIMER_SAMPLE_ENCODER,  // encoder sampleCountersInBuffer samples
+};
+
+struct mtl_timer_op {
+    struct pl_timer_t *timer;
+    void *sample_buffer; // id<MTLCounterSampleBuffer> borrowed
+    unsigned start_index;
+    unsigned end_index;
+    unsigned entry_index;
+    enum mtl_timer_sample_mode mode;
+    bool registered;
+};
+
+struct mtl_timer_op mtl_timer_op_begin(pl_gpu gpu, pl_timer timer,
+                                       enum mtl_timer_op_kind kind);
+void mtl_timer_op_cancel(pl_gpu gpu, struct mtl_timer_op *op);
+bool mtl_timer_op_attach_render(pl_gpu gpu, const struct mtl_timer_op *op,
+                                MTLRenderPassDescriptor *rpd);
+bool mtl_timer_op_attach_compute(pl_gpu gpu, const struct mtl_timer_op *op,
+                                 MTLComputePassDescriptor *cpd);
+bool mtl_timer_op_attach_blit(pl_gpu gpu, const struct mtl_timer_op *op,
+                              MTLBlitPassDescriptor *bpd);
+void mtl_timer_op_sample_render(const struct mtl_timer_op *op,
+                                id<MTLRenderCommandEncoder> enc, bool end);
+void mtl_timer_op_sample_compute(const struct mtl_timer_op *op,
+                                 id<MTLComputeCommandEncoder> enc, bool end);
+void mtl_timer_op_sample_blit(const struct mtl_timer_op *op,
+                              id<MTLBlitCommandEncoder> enc, bool end);
+
+// Internal introspection/test seam: whether render-pass timers can use
+// per-pass counters, and a temporary fallback override (it cannot clear the
+// permanent allocation-failure latch).
+bool mtl_timer_per_pass_supported(pl_gpu gpu);
+void mtl_timer_force_fallback(pl_gpu gpu, bool force);
 
 // Queue an asynchronous operation callback to fire after the current pending
 // command buffer completes. Must be drained on the render thread (gpu.m).

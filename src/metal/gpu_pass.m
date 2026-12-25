@@ -856,8 +856,12 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
                 return;
             }
 
+            struct mtl_timer_op top = mtl_timer_op_begin(gpu, params->timer,
+                                                         MTL_TIMER_OP_RENDER);
+
             MTLRenderPassDescriptor *rpd =
                 [MTLRenderPassDescriptor renderPassDescriptor];
+            mtl_timer_op_attach_render(gpu, &top, rpd);
             MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[0];
             ca.texture = target;
             ca.loadAction = pass->params.load_target
@@ -867,6 +871,7 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
             id<MTLRenderCommandEncoder> enc =
                 [cb renderCommandEncoderWithDescriptor:rpd];
             if (!enc) {
+                mtl_timer_op_cancel(gpu, &top);
                 pass_run_failed(gpu, "render encoder creation");
                 return;
             }
@@ -898,6 +903,7 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
                                           &params->desc_bindings[i]))
                 {
                     [enc endEncoding];
+                    mtl_timer_op_cancel(gpu, &top);
                     pass_run_failed(gpu, "binding descriptor");
                     return;
                 }
@@ -917,6 +923,7 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
                 id<MTLBuffer> vbuf = (__bridge id<MTLBuffer>) vb->buf;
                 if (!vbuf) {
                     [enc endEncoding];
+                    mtl_timer_op_cancel(gpu, &top);
                     pass_run_failed(gpu, "missing vertex buffer");
                     return;
                 }
@@ -931,6 +938,7 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
                                       vsize, &voff);
                 if (!vbuf) {
                     [enc endEncoding];
+                    mtl_timer_op_cancel(gpu, &top);
                     pass_run_failed(gpu, "vertex buffer allocation");
                     return;
                 }
@@ -956,11 +964,13 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
                 }
                 if (!ibuf) {
                     [enc endEncoding];
+                    mtl_timer_op_cancel(gpu, &top);
                     pass_run_failed(gpu, "index buffer allocation");
                     return;
                 }
             }
 
+            mtl_timer_op_sample_render(&top, enc, false);
             if (indexed) {
                 MTLIndexType it = params->index_fmt == PL_INDEX_UINT16
                                 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
@@ -974,11 +984,11 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
                          vertexStart:0
                          vertexCount:(NSUInteger) params->vertex_count];
             }
+            mtl_timer_op_sample_render(&top, enc, true);
 
             [enc endEncoding];
             p->pending_work = true;
             mtl_stamp_pass_resources(gpu, params);
-            mtl_timer_begin(gpu, params->timer);
             return;
         }
 
@@ -992,8 +1002,19 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
             return;
         }
 
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        struct mtl_timer_op top = mtl_timer_op_begin(gpu, params->timer,
+                                                     MTL_TIMER_OP_COMPUTE);
+        id<MTLComputeCommandEncoder> enc = nil;
+        if (top.mode == MTL_TIMER_SAMPLE_STAGE) {
+            MTLComputePassDescriptor *cpd =
+                [MTLComputePassDescriptor computePassDescriptor];
+            mtl_timer_op_attach_compute(gpu, &top, cpd);
+            enc = [cb computeCommandEncoderWithDescriptor:cpd];
+        } else {
+            enc = [cb computeCommandEncoder];
+        }
         if (!enc) {
+            mtl_timer_op_cancel(gpu, &top);
             pass_run_failed(gpu, "compute encoder creation");
             return;
         }
@@ -1007,6 +1028,7 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
                                        &params->desc_bindings[i]))
             {
                 [enc endEncoding];
+                mtl_timer_op_cancel(gpu, &top);
                 pass_run_failed(gpu, "binding compute descriptor");
                 return;
             }
@@ -1024,10 +1046,11 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
         MTLSize grid = MTLSizeMake((NSUInteger) params->compute_groups[0],
                                    (NSUInteger) params->compute_groups[1],
                                    (NSUInteger) params->compute_groups[2]);
+        mtl_timer_op_sample_compute(&top, enc, false);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        mtl_timer_op_sample_compute(&top, enc, true);
         [enc endEncoding];
         p->pending_work = true;
         mtl_stamp_pass_resources(gpu, params);
-        mtl_timer_begin(gpu, params->timer);
     }
 }

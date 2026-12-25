@@ -14,6 +14,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 
 #include <pthread.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include "gpu_tests.h"
@@ -631,6 +632,39 @@ static pl_pass metal_simple_pass(pl_gpu gpu)
     ));
 }
 
+static pl_pass metal_busy_pass(pl_gpu gpu)
+{
+    static const char *vert =
+        "#version 450\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *frag =
+        "#version 450\n"
+        "layout(location = 0) out vec4 color;\n"
+        "void main() {\n"
+        "    float acc = 0.0;\n"
+        "    for (int i = 0; i < 128; i++)\n"
+        "        acc += cos(float(i) + gl_FragCoord.x * gl_FragCoord.y);\n"
+        "    color = vec4(acc * 1e-6, 0.5, 0.75, 1.0);\n"
+        "}\n";
+    struct pl_vertex_attrib attr = {
+        .name = "pos",
+        .fmt = pl_find_named_fmt(gpu, "rg32f"),
+        .offset = 0,
+        .location = 0,
+    };
+    return pl_pass_create(gpu, pl_pass_params(
+        .type = PL_PASS_RASTER,
+        .glsl_shader = frag,
+        .vertex_shader = vert,
+        .vertex_type = PL_PRIM_TRIANGLE_LIST,
+        .vertex_attribs = &attr,
+        .num_vertex_attribs = 1,
+        .vertex_stride = 2 * sizeof(float),
+        .target_format = pl_find_named_fmt(gpu, "rgba8"),
+    ));
+}
+
 static void metal_timer_tests(pl_gpu gpu)
 {
     enum { W = 8, H = 8 };
@@ -675,7 +709,8 @@ static void metal_timer_tests(pl_gpu gpu)
     REQUIRE(ns_finish > 0);
     REQUIRE(pl_timer_query(gpu, timer) == 0);
 
-    // Reusing a timer twice within one command buffer must not duplicate.
+    // Reusing a timer twice within one command buffer must not duplicate;
+    // the first timed pass owns the single sample for that batch.
     pl_pass_run(gpu, &rp);
     pl_pass_run(gpu, &rp);
     pl_gpu_finish(gpu);
@@ -707,6 +742,488 @@ static void metal_timer_tests(pl_gpu gpu)
     pl_pass_destroy(gpu, &pass);
     pl_tex_destroy(gpu, &target);
     printf("metal: timer completion/ring/in-flight-destroy ok\n");
+}
+
+static void metal_per_pass_timer_tests(pl_gpu gpu)
+{
+    enum { MED = 384, HEAVY = 512, BALL = 2048 };
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+
+    pl_tex medium = pl_tex_create(gpu, pl_tex_params(
+        .w = MED, .h = MED, .format = rgba8, .renderable = true,
+    ));
+    pl_tex heavy = pl_tex_create(gpu, pl_tex_params(
+        .w = HEAVY, .h = HEAVY, .format = rgba8, .renderable = true,
+    ));
+    pl_tex ballast = pl_tex_create(gpu, pl_tex_params(
+        .w = BALL, .h = BALL, .format = rgba8, .renderable = true,
+    ));
+    REQUIRE(medium && heavy && ballast);
+    pl_pass busy_pass = metal_busy_pass(gpu);
+    pl_pass cpass = pl_pass_create(gpu, pl_pass_params(
+        .type = PL_PASS_COMPUTE,
+        .glsl_shader =
+            "#version 450\n"
+            "layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;\n"
+            "void main() {}\n",
+    ));
+    REQUIRE(busy_pass && cpass);
+
+    static const float verts[6] = { -1, -1,  3, -1,  -1, 3 };
+    struct pl_pass_run_params rp_med = {
+        .pass = busy_pass,
+        .target = medium,
+        .vertex_count = 3,
+        .vertex_data = verts,
+        .viewport = { 0, 0, MED, MED },
+        .scissors = { 0, 0, MED, MED },
+    };
+    struct pl_pass_run_params rp_heavy = {
+        .pass = busy_pass,
+        .target = heavy,
+        .vertex_count = 3,
+        .vertex_data = verts,
+        .viewport = { 0, 0, HEAVY, HEAVY },
+        .scissors = { 0, 0, HEAVY, HEAVY },
+    };
+    struct pl_pass_run_params rp_compute = {
+        .pass = cpass,
+        .compute_groups = { 1, 1, 1 },
+    };
+    struct pl_pass_run_params rp_ballast = {
+        .pass = busy_pass,
+        .target = ballast,
+        .vertex_count = 3,
+        .vertex_data = verts,
+        .viewport = { 0, 0, BALL, BALL },
+        .scissors = { 0, 0, BALL, BALL },
+    };
+
+    // Warm up pipelines/targets so first-use Metal pipeline JIT work does not
+    // dominate or skew the measured pass timings.
+    pl_pass_run(gpu, &rp_med);
+    pl_pass_run(gpu, &rp_heavy);
+    pl_pass_run(gpu, &rp_compute);
+    pl_pass_run(gpu, &rp_ballast);
+    pl_gpu_finish(gpu);
+
+    struct pl_gpu_metal *mp = PL_PRIV(gpu);
+    bool per_pass = mtl_timer_per_pass_supported(gpu);
+    bool compute_per_pass = per_pass && !mp->timer_sampling_failed &&
+        (mp->timer_stage_sampling || mp->timer_dispatch_sampling);
+    printf("metal: per-pass timer sampling %s\n",
+           per_pass ? "enabled" : "unsupported (using fallback)");
+
+    // Cancelled reservations must never reuse consumed sample indices, even
+    // if an encoder/descriptor may already have referenced them.
+    pl_timer t_cancel = pl_timer_create(gpu);
+    REQUIRE(t_cancel);
+    struct mtl_timer_op cancel_op =
+        mtl_timer_op_begin(gpu, t_cancel, MTL_TIMER_OP_RENDER);
+    REQUIRE(cancel_op.registered);
+    if (cancel_op.mode != MTL_TIMER_SAMPLE_NONE) {
+        unsigned start = cancel_op.start_index;
+        mtl_timer_op_cancel(gpu, &cancel_op);
+        struct mtl_timer_op retry =
+            mtl_timer_op_begin(gpu, t_cancel, MTL_TIMER_OP_RENDER);
+        REQUIRE(retry.registered);
+        REQUIRE(retry.mode != MTL_TIMER_SAMPLE_NONE);
+        REQUIRE(retry.start_index >= start + 2);
+        mtl_timer_op_cancel(gpu, &retry);
+    } else {
+        mtl_timer_op_cancel(gpu, &cancel_op);
+    }
+    pl_timer_destroy(gpu, &t_cancel);
+    // Commit an untimed operation to retire any cancelled sample buffer.
+    pl_pass_run(gpu, &rp_med);
+    pl_gpu_flush(gpu);
+    pl_gpu_finish(gpu);
+
+    struct pl_pass_run_params rp;
+    // Warm up the timed sampling path too (sample-buffer descriptors and the
+    // sampled shader pipeline variants) so one-time setup/JIT does not skew
+    // per-pass timings relative to fallback timings.
+    for (int w = 0; w < 2; w++) {
+        pl_timer tw1 = pl_timer_create(gpu);
+        pl_timer tw2 = pl_timer_create(gpu);
+        pl_timer tw3 = pl_timer_create(gpu);
+        REQUIRE(tw1 && tw2 && tw3);
+        rp = rp_med;
+        rp.timer = tw1;
+        pl_pass_run(gpu, &rp);
+        rp = rp_heavy;
+        rp.timer = tw2;
+        pl_pass_run(gpu, &rp);
+        rp = rp_compute;
+        rp.timer = tw3;
+        pl_pass_run(gpu, &rp);
+        pl_pass_run(gpu, &rp_ballast);
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_timer(gpu, tw1) > 0);
+        REQUIRE(metal_wait_timer(gpu, tw2) > 0);
+        REQUIRE(metal_wait_timer(gpu, tw3) > 0);
+        pl_timer_destroy(gpu, &tw3);
+        pl_timer_destroy(gpu, &tw2);
+        pl_timer_destroy(gpu, &tw1);
+    }
+
+    // Two sequential passes (one heavier) and a compute pass with distinct
+    // timers in a single command buffer.
+    pl_timer t_med = pl_timer_create(gpu);
+    pl_timer t_heavy = pl_timer_create(gpu);
+    pl_timer t_compute = pl_timer_create(gpu);
+    REQUIRE(t_med && t_heavy && t_compute);
+
+    rp = rp_med;
+    rp.timer = t_med;
+    pl_pass_run(gpu, &rp);
+    rp = rp_heavy;
+    rp.timer = t_heavy;
+    pl_pass_run(gpu, &rp);
+    rp = rp_compute;
+    rp.timer = t_compute;
+    pl_pass_run(gpu, &rp);
+    // Untimed ballast work ensures the whole-buffer fallback interval is
+    // comfortably larger than any single per-pass sample.
+    pl_pass_run(gpu, &rp_ballast);
+    pl_gpu_flush(gpu);
+
+    uint64_t ns_med = metal_wait_timer(gpu, t_med);
+    uint64_t ns_heavy = metal_wait_timer(gpu, t_heavy);
+    uint64_t ns_compute = metal_wait_timer(gpu, t_compute);
+    printf("metal: per-pass timers med=%llu heavy=%llu compute=%llu ns\n",
+           (unsigned long long) ns_med, (unsigned long long) ns_heavy,
+           (unsigned long long) ns_compute);
+    REQUIRE(ns_med > 0 && ns_heavy > 0 && ns_compute > 0);
+    REQUIRE(pl_timer_query(gpu, t_med) == 0);
+    REQUIRE(pl_timer_query(gpu, t_heavy) == 0);
+    REQUIRE(pl_timer_query(gpu, t_compute) == 0);
+    if (per_pass) {
+        REQUIRE(ns_heavy > ns_med);
+        if (compute_per_pass) {
+            REQUIRE(ns_med > ns_compute);
+            REQUIRE(ns_heavy > ns_compute);
+        } else {
+            REQUIRE(ns_compute > ns_heavy); // whole-buffer fallback
+        }
+    } else {
+        REQUIRE(ns_med == ns_heavy && ns_heavy == ns_compute);
+    }
+
+    // Capture whole-command-buffer fallback timing for the same three ops.
+    mtl_timer_force_fallback(gpu, true);
+    pl_timer t_fb_med = pl_timer_create(gpu);
+    pl_timer t_fb_heavy = pl_timer_create(gpu);
+    pl_timer t_fb_compute = pl_timer_create(gpu);
+    REQUIRE(t_fb_med && t_fb_heavy && t_fb_compute);
+
+    rp = rp_med;
+    rp.timer = t_fb_med;
+    pl_pass_run(gpu, &rp);
+    rp = rp_heavy;
+    rp.timer = t_fb_heavy;
+    pl_pass_run(gpu, &rp);
+    rp = rp_compute;
+    rp.timer = t_fb_compute;
+    pl_pass_run(gpu, &rp);
+    pl_pass_run(gpu, &rp_ballast);
+    pl_gpu_flush(gpu);
+
+    uint64_t ns_fb = metal_wait_timer(gpu, t_fb_med);
+    uint64_t ns_fb_heavy = metal_wait_timer(gpu, t_fb_heavy);
+    uint64_t ns_fb_compute = metal_wait_timer(gpu, t_fb_compute);
+    printf("metal: fallback whole-buffer = %llu / %llu / %llu ns\n",
+           (unsigned long long) ns_fb, (unsigned long long) ns_fb_heavy,
+           (unsigned long long) ns_fb_compute);
+    REQUIRE(ns_fb > 0);
+    REQUIRE(ns_fb == ns_fb_heavy && ns_fb == ns_fb_compute);
+    if (per_pass) {
+        // Per-pass samples must lie strictly inside the whole-buffer
+        // interval, so whole-buffer fallback cannot masquerade as per-pass.
+        REQUIRE(ns_med < ns_fb);
+        REQUIRE(ns_heavy < ns_fb);
+        if (compute_per_pass) {
+            REQUIRE(ns_compute < ns_fb);
+            REQUIRE(ns_med + ns_heavy + ns_compute <= ns_fb);
+        } else {
+            REQUIRE(ns_compute == ns_fb);
+        }
+    }
+    mtl_timer_force_fallback(gpu, false);
+    pl_timer_destroy(gpu, &t_fb_compute);
+    pl_timer_destroy(gpu, &t_fb_heavy);
+    pl_timer_destroy(gpu, &t_fb_med);
+
+    // Timer destroyed after flush but before completion while another timer
+    // from the same batch stays alive.
+    pl_timer doomed = pl_timer_create(gpu);
+    pl_timer survivor = pl_timer_create(gpu);
+    REQUIRE(doomed && survivor);
+    rp = rp_med;
+    rp.timer = doomed;
+    pl_pass_run(gpu, &rp);
+    rp = rp_heavy;
+    rp.timer = survivor;
+    pl_pass_run(gpu, &rp);
+    pl_gpu_flush(gpu);
+    pl_timer_destroy(gpu, &doomed);
+    uint64_t ns_survivor = metal_wait_timer(gpu, survivor);
+    printf("metal: in-flight destroy survivor = %llu ns\n",
+           (unsigned long long) ns_survivor);
+    REQUIRE(ns_survivor > 0);
+    REQUIRE(pl_timer_query(gpu, survivor) == 0);
+    pl_timer_destroy(gpu, &survivor);
+
+    // Multi-segment test: >128 timed operations in one command buffer must
+    // span multiple sample-buffer segments and still resolve every timer.
+    enum { TSIZE = 8, TIMER_BATCH = 130 };
+    pl_tex tiny = pl_tex_create(gpu, pl_tex_params(
+        .w = TSIZE, .h = TSIZE, .format = rgba8, .renderable = true,
+        .host_readable = true,
+    ));
+    REQUIRE(tiny);
+    pl_pass simple_pass = metal_simple_pass(gpu);
+    REQUIRE(simple_pass);
+    struct pl_pass_run_params rp_tiny = {
+        .pass = simple_pass,
+        .target = tiny,
+        .vertex_count = 3,
+        .vertex_data = verts,
+        .viewport = { 0, 0, TSIZE, TSIZE },
+        .scissors = { 0, 0, TSIZE, TSIZE },
+    };
+    pl_pass_run(gpu, &rp_tiny);
+    pl_gpu_finish(gpu);
+
+    pl_timer *timers = calloc(TIMER_BATCH, sizeof(*timers));
+    REQUIRE(timers);
+    for (int i = 0; i < TIMER_BATCH; i++) {
+        timers[i] = pl_timer_create(gpu);
+        REQUIRE(timers[i]);
+        rp = rp_tiny;
+        rp.timer = timers[i];
+        pl_pass_run(gpu, &rp);
+    }
+    if (per_pass)
+        REQUIRE(mp->num_timer_segments >= 2);
+    pl_gpu_flush(gpu);
+    pl_gpu_finish(gpu);
+    for (int i = 0; i < TIMER_BATCH; i++) {
+        REQUIRE(pl_timer_query(gpu, timers[i]) > 0);
+        REQUIRE(pl_timer_query(gpu, timers[i]) == 0);
+        pl_timer_destroy(gpu, &timers[i]);
+    }
+    free(timers);
+
+    if (per_pass) {
+        // Completed segments are pooled (bounded) and reused across batches.
+        REQUIRE(mp->num_timer_pool_buffers >= 1);
+        REQUIRE(mp->num_timer_pool_buffers <= MTL_TIMER_POOL_MAX);
+        unsigned pooled = mp->num_timer_pool_buffers;
+        pl_timer t_reuse = pl_timer_create(gpu);
+        REQUIRE(t_reuse);
+        rp = rp_tiny;
+        rp.timer = t_reuse;
+        pl_pass_run(gpu, &rp);
+        REQUIRE(mp->num_timer_pool_buffers == pooled - 1);
+        pl_gpu_finish(gpu);
+        REQUIRE(metal_wait_timer(gpu, t_reuse) > 0);
+        REQUIRE(mp->num_timer_pool_buffers == pooled);
+        pl_timer_destroy(gpu, &t_reuse);
+    }
+
+    // Simulate a device with no stage-boundary sampling and no supported
+    // encoder-boundary sampling points: timers must skip sampling cleanly and
+    // use the whole-command-buffer fallback.
+    bool saved_stage = mp->timer_stage_sampling;
+    bool saved_draw = mp->timer_draw_sampling;
+    bool saved_dispatch = mp->timer_dispatch_sampling;
+    bool saved_blit = mp->timer_blit_sampling;
+    bool saved_failed = mp->timer_sampling_failed;
+    mp->timer_stage_sampling = false;
+    mp->timer_draw_sampling = false;
+    mp->timer_dispatch_sampling = false;
+    mp->timer_blit_sampling = false;
+    mtl_timer_force_fallback(gpu, false);
+    REQUIRE(!mtl_timer_per_pass_supported(gpu));
+
+    pl_timer t_skip = pl_timer_create(gpu);
+    REQUIRE(t_skip);
+    for (int kind = MTL_TIMER_OP_RENDER; kind <= MTL_TIMER_OP_BLIT; kind++) {
+        struct mtl_timer_op skip_op = mtl_timer_op_begin(
+            gpu, t_skip, (enum mtl_timer_op_kind) kind);
+        REQUIRE(skip_op.registered);
+        REQUIRE(skip_op.mode == MTL_TIMER_SAMPLE_NONE);
+        mtl_timer_op_cancel(gpu, &skip_op);
+    }
+    pl_timer_destroy(gpu, &t_skip);
+
+    pl_timer t_v1 = pl_timer_create(gpu);
+    pl_timer t_v2 = pl_timer_create(gpu);
+    REQUIRE(t_v1 && t_v2);
+    rp = rp_tiny;
+    rp.timer = t_v1;
+    pl_pass_run(gpu, &rp);
+    rp = rp_tiny;
+    rp.timer = t_v2;
+    pl_pass_run(gpu, &rp);
+    REQUIRE(mp->num_timer_segments == 0); // skipped sampling cleanly
+    pl_gpu_flush(gpu);
+    uint64_t ns_v1 = metal_wait_timer(gpu, t_v1);
+    uint64_t ns_v2 = metal_wait_timer(gpu, t_v2);
+    REQUIRE(ns_v1 > 0 && ns_v1 == ns_v2);
+    REQUIRE(pl_timer_query(gpu, t_v1) == 0);
+    REQUIRE(pl_timer_query(gpu, t_v2) == 0);
+    pl_timer_destroy(gpu, &t_v2);
+    pl_timer_destroy(gpu, &t_v1);
+
+    // Restore capabilities, then verify the test override cannot clear a
+    // permanent allocation-failure latch.
+    mp->timer_stage_sampling = saved_stage;
+    mp->timer_draw_sampling = saved_draw;
+    mp->timer_dispatch_sampling = saved_dispatch;
+    mp->timer_blit_sampling = saved_blit;
+    mp->timer_sampling_failed = true;
+    mtl_timer_force_fallback(gpu, false);
+    REQUIRE(!mtl_timer_per_pass_supported(gpu));
+    mp->timer_sampling_failed = saved_failed;
+
+    pl_timer_destroy(gpu, &t_compute);
+    pl_timer_destroy(gpu, &t_heavy);
+    pl_timer_destroy(gpu, &t_med);
+    pl_pass_destroy(gpu, &simple_pass);
+    pl_pass_destroy(gpu, &cpass);
+    pl_pass_destroy(gpu, &busy_pass);
+    pl_tex_destroy(gpu, &tiny);
+    pl_tex_destroy(gpu, &ballast);
+    pl_tex_destroy(gpu, &heavy);
+    pl_tex_destroy(gpu, &medium);
+    printf("metal: per-pass timer sampling/fallback/lifecycle ok\n");
+}
+
+static void metal_upload_timer_tests(pl_gpu gpu)
+{
+    enum { SW = 8, SH = 8, LW = 1024, LH = 1024, BW = 2048, BH = 2048 };
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+
+    pl_tex small = pl_tex_create(gpu, pl_tex_params(
+        .w = SW, .h = SH, .format = rgba8,
+        .sampleable = true, .blit_src = true, .host_writable = true,
+    ));
+    pl_tex large = pl_tex_create(gpu, pl_tex_params(
+        .w = LW, .h = LH, .format = rgba8,
+        .sampleable = true, .blit_src = true, .host_writable = true,
+    ));
+    pl_tex ballast = pl_tex_create(gpu, pl_tex_params(
+        .w = BW, .h = BH, .format = rgba8,
+        .sampleable = true, .blit_src = true, .host_writable = true,
+    ));
+    REQUIRE(small && large && ballast);
+    size_t small_size = (size_t) SW * SH * 4;
+    size_t large_size = (size_t) LW * LH * 4;
+    size_t ballast_size = (size_t) BW * BH * 4;
+    uint8_t *small_src = calloc(1, small_size);
+    uint8_t *large_src = calloc(1, large_size);
+    uint8_t *ballast_src = calloc(1, ballast_size);
+    REQUIRE(small_src && large_src && ballast_src);
+
+    // Warm up private-storage upload blits, including the timed sampling path.
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = small, .ptr = small_src,
+    )));
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = large, .ptr = large_src,
+    )));
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = ballast, .ptr = ballast_src,
+    )));
+    pl_gpu_finish(gpu);
+    for (int w = 0; w < 2; w++) {
+        pl_timer tw1 = pl_timer_create(gpu);
+        pl_timer tw2 = pl_timer_create(gpu);
+        REQUIRE(tw1 && tw2);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = small, .ptr = small_src, .timer = tw1,
+        )));
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = large, .ptr = large_src, .timer = tw2,
+        )));
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = ballast, .ptr = ballast_src,
+        )));
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_timer(gpu, tw1) > 0);
+        REQUIRE(metal_wait_timer(gpu, tw2) > 0);
+        pl_timer_destroy(gpu, &tw2);
+        pl_timer_destroy(gpu, &tw1);
+    }
+
+    bool per_pass = mtl_timer_per_pass_supported(gpu);
+    pl_timer t_small = pl_timer_create(gpu);
+    pl_timer t_large = pl_timer_create(gpu);
+    REQUIRE(t_small && t_large);
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = small, .ptr = small_src, .timer = t_small,
+    )));
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = large, .ptr = large_src, .timer = t_large,
+    )));
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = ballast, .ptr = ballast_src,
+    )));
+    pl_gpu_flush(gpu);
+    uint64_t ns_small = metal_wait_timer(gpu, t_small);
+    uint64_t ns_large = metal_wait_timer(gpu, t_large);
+    printf("metal: upload timers small=%llu slow=%llu ns\n",
+           (unsigned long long) ns_small, (unsigned long long) ns_large);
+    REQUIRE(ns_small > 0 && ns_large > 0);
+    REQUIRE(pl_timer_query(gpu, t_small) == 0);
+    REQUIRE(pl_timer_query(gpu, t_large) == 0);
+    if (per_pass)
+        REQUIRE(ns_large > ns_small);
+    else
+        REQUIRE(ns_large == ns_small);
+
+    // Compare against whole-command-buffer fallback for the same uploads.
+    mtl_timer_force_fallback(gpu, true);
+    pl_timer t_fb_small = pl_timer_create(gpu);
+    pl_timer t_fb_large = pl_timer_create(gpu);
+    REQUIRE(t_fb_small && t_fb_large);
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = small, .ptr = small_src, .timer = t_fb_small,
+    )));
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = large, .ptr = large_src, .timer = t_fb_large,
+    )));
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = ballast, .ptr = ballast_src,
+    )));
+    pl_gpu_flush(gpu);
+    uint64_t ns_fb = metal_wait_timer(gpu, t_fb_small);
+    uint64_t ns_fb_large = metal_wait_timer(gpu, t_fb_large);
+    printf("metal: upload fallback whole-buffer = %llu / %llu ns\n",
+           (unsigned long long) ns_fb, (unsigned long long) ns_fb_large);
+    REQUIRE(ns_fb > 0 && ns_fb == ns_fb_large);
+    if (per_pass) {
+        REQUIRE(ns_small < ns_fb);
+        REQUIRE(ns_large < ns_fb);
+        REQUIRE(ns_small + ns_large <= ns_fb);
+    }
+    mtl_timer_force_fallback(gpu, false);
+
+    pl_timer_destroy(gpu, &t_fb_large);
+    pl_timer_destroy(gpu, &t_fb_small);
+    pl_timer_destroy(gpu, &t_large);
+    pl_timer_destroy(gpu, &t_small);
+    free(ballast_src);
+    free(large_src);
+    free(small_src);
+    pl_tex_destroy(gpu, &ballast);
+    pl_tex_destroy(gpu, &large);
+    pl_tex_destroy(gpu, &small);
+    printf("metal: per-pass upload timers/fallback ok\n");
 }
 
 static void metal_upload_tests(pl_gpu gpu)
@@ -2392,6 +2909,8 @@ int main()
 
     // ---- completion-driven GPU timers ----
     metal_timer_tests(gpu);
+    metal_per_pass_timer_tests(gpu);
+    metal_upload_timer_tests(gpu);
 
     // ---- upload paths: private storage, buffer source, 3D pitches ----
     metal_upload_tests(gpu);

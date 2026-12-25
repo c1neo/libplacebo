@@ -666,11 +666,23 @@ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
         }
 
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) p->pending_cb;
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        struct mtl_timer_op top = mtl_timer_op_begin(gpu, params->timer,
+                                                     MTL_TIMER_OP_BLIT);
+        id<MTLBlitCommandEncoder> blit = nil;
+        if (top.mode == MTL_TIMER_SAMPLE_STAGE) {
+            MTLBlitPassDescriptor *bpd =
+                [MTLBlitPassDescriptor blitPassDescriptor];
+            mtl_timer_op_attach_blit(gpu, &top, bpd);
+            blit = [cb blitCommandEncoderWithDescriptor:bpd];
+        } else {
+            blit = [cb blitCommandEncoder];
+        }
         if (!blit) {
+            mtl_timer_op_cancel(gpu, &top);
             PL_ERR(gpu, "Metal: failed creating blit encoder for texture upload");
             return false;
         }
+        mtl_timer_op_sample_blit(&top, blit, false);
         [blit copyFromBuffer:src_buf
                 sourceOffset:src_offset
            sourceBytesPerRow:src_row_pitch
@@ -680,6 +692,7 @@ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
             destinationSlice:0
             destinationLevel:0
            destinationOrigin:region.origin];
+        mtl_timer_op_sample_blit(&top, blit, true);
         [blit endEncoding];
         p->pending_work = true;
 
@@ -689,7 +702,6 @@ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
         metal_stamp_tex(p, tex);
         if (params->buf)
             metal_stamp_buf(p, params->buf);
-        mtl_timer_begin(gpu, params->timer);
         ok = true;
 
         if (params->callback) {
@@ -710,6 +722,9 @@ bool mtl_tex_upload(pl_gpu gpu, const struct pl_tex_transfer_params *params)
 
 bool mtl_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params)
 {
+    // Downloads synchronously copy from shared storage after waiting for
+    // pending GPU work; no GPU transfer command is encoded here, so
+    // params->timer is unused (preserving the previous backend behavior).
     mtl_drain_callbacks(gpu);
     pl_tex tex = params->tex;
     struct pl_tex_metal *tp = PL_PRIV(tex);
