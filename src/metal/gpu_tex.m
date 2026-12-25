@@ -55,10 +55,12 @@ static bool wait_resource(pl_gpu gpu, uint64_t *last_gen)
 // into the texture on the GPU. Staging buffers are retained by the pool and
 // reused once their last GPU generation has completed (checked via the shared
 // event, never by waiting on the CPU), so no per-upload completion callback is
-// needed.
-
-#define MTL_STAGE_ALIGNMENT 256
-#define MTL_STAGE_POOL_MAX  6
+// needed. Completed non-current buffers are trimmed by mtl_stage_pool_trim()
+// to keep live count <= MTL_STAGE_POOL_MAX and live bytes <=
+// MTL_STAGE_RETAINED_BUDGET (min(MTL_STAGE_POOL_BUDGET,
+// MTL_STAGE_POOL_MAX * MTL_STAGE_KEEP_SMALL)). The idle finish path also drops
+// oversized completed buffers so only small fast-path slots stay warm.
+// Current-generation and in-flight buffers are never touched.
 
 static bool stage_entry_done(struct pl_gpu_metal *p,
                              const struct mtl_stage_buf *sb)
@@ -71,6 +73,76 @@ static bool stage_entry_done(struct pl_gpu_metal *p,
     return ev && ev.signaledValue >= sb->last_gen;
 }
 
+static bool stage_entry_completed_noncurrent(struct pl_gpu_metal *p,
+                                             const struct mtl_stage_buf *sb)
+{
+    return sb->buf && sb->last_gen != p->current_gen &&
+           stage_entry_done(p, sb);
+}
+
+static void mtl_stage_buf_release(struct pl_gpu_metal *p,
+                                  struct mtl_stage_buf *sb)
+{
+    if (!sb->buf)
+        return;
+    [(__bridge id<MTLBuffer>) sb->buf release];
+    if (sb->last_gen != p->current_gen && p->stage_noncurrent_count)
+        p->stage_noncurrent_count--;
+    if (p->stage_live_count)
+        p->stage_live_count--;
+    if (p->stage_live_bytes >= sb->capacity)
+        p->stage_live_bytes -= sb->capacity;
+    else
+        p->stage_live_bytes = 0;
+    *sb = (struct mtl_stage_buf) {0};
+}
+
+static void mtl_stage_buf_mark_current(struct pl_gpu_metal *p,
+                                       struct mtl_stage_buf *sb)
+{
+    if (sb->last_gen != p->current_gen && p->stage_noncurrent_count)
+        p->stage_noncurrent_count--;
+    sb->last_gen = p->current_gen;
+}
+
+static int mtl_stage_capacity_cmp_desc(const void *a, const void *b)
+{
+    const struct mtl_stage_buf *sa = *(const struct mtl_stage_buf * const *) a;
+    const struct mtl_stage_buf *sb = *(const struct mtl_stage_buf * const *) b;
+    if (sa->capacity < sb->capacity)
+        return 1;
+    if (sa->capacity > sb->capacity)
+        return -1;
+    return 0;
+}
+
+static void mtl_stage_pool_compact(struct pl_gpu_metal *p)
+{
+    size_t dst = 0;
+    for (size_t i = 0; i < p->num_stage_bufs; i++) {
+        if (!p->stage_bufs[i].buf)
+            continue;
+        if (dst != i)
+            p->stage_bufs[dst] = p->stage_bufs[i];
+        dst++;
+    }
+    p->num_stage_bufs = dst;
+    p->stage_live_count = dst;
+    p->stage_noop_valid = false;
+    if (dst == 0) {
+        pl_free(p->stage_bufs);
+        p->stage_bufs = NULL;
+        p->cap_stage_bufs = 0;
+        return;
+    }
+    size_t keep_cap = PL_MAX(dst, (size_t) 4);
+    if (keep_cap < p->cap_stage_bufs) {
+        p->stage_bufs = pl_realloc(NULL, p->stage_bufs,
+                                   keep_cap * sizeof(*p->stage_bufs));
+        p->cap_stage_bufs = keep_cap;
+    }
+}
+
 void mtl_stage_pool_destroy(struct pl_gpu_metal *p)
 {
     for (size_t i = 0; i < p->num_stage_bufs; i++) {
@@ -80,6 +152,98 @@ void mtl_stage_pool_destroy(struct pl_gpu_metal *p)
     pl_free(p->stage_bufs);
     p->stage_bufs = NULL;
     p->num_stage_bufs = p->cap_stage_bufs = 0;
+    p->stage_live_count = p->stage_live_bytes = 0;
+    p->stage_noncurrent_count = 0;
+    p->stage_noop_valid = false;
+}
+
+void mtl_stage_pool_generation_advanced(struct pl_gpu_metal *p)
+{
+    // Every entry that was current becomes non-current at generation advance.
+    p->stage_noncurrent_count = p->stage_live_count;
+    p->stage_noop_valid = false;
+}
+
+void mtl_stage_pool_trim(struct pl_gpu_metal *p, bool idle)
+{
+    size_t byte_cap = MTL_STAGE_RETAINED_BUDGET;
+    if (p->stage_noncurrent_count == 0)
+        return;
+    if (!idle && p->stage_live_count <= MTL_STAGE_POOL_MAX &&
+        p->stage_live_bytes <= byte_cap)
+    {
+        return;
+    }
+
+    uint64_t signal = 0;
+    if (!idle) {
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+        signal = ev ? ev.signaledValue : 0;
+        // Repeated burst uploads with no eligible completed entries can skip
+        // scanning until the event, generation or non-current set changes.
+        if (p->stage_noop_valid && p->stage_noop_gen == p->current_gen &&
+            p->stage_noop_signal == signal &&
+            p->stage_noop_noncurrent == p->stage_noncurrent_count)
+        {
+            return;
+        }
+    }
+
+    bool released = false;
+    bool need_caps = p->stage_live_count > MTL_STAGE_POOL_MAX ||
+                     p->stage_live_bytes > byte_cap;
+    struct mtl_stage_buf **cand = NULL;
+    size_t ncand = 0, cand_cap = 0;
+
+    // Single pass: collect completed non-current candidates and release idle
+    // oversized buffers right away. Completion state can change asynchronously
+    // while this loop runs, so only entries observed eligible here are used.
+    for (size_t i = 0; i < p->num_stage_bufs; i++) {
+        struct mtl_stage_buf *sb = &p->stage_bufs[i];
+        if (!stage_entry_completed_noncurrent(p, sb))
+            continue;
+        if (idle && sb->capacity > MTL_STAGE_KEEP_SMALL) {
+            mtl_stage_buf_release(p, sb);
+            released = true;
+            continue;
+        }
+        if (!need_caps)
+            continue;
+        if (ncand == cand_cap) {
+            cand_cap = cand_cap ? cand_cap * 2 : 8;
+            cand = pl_realloc(NULL, cand, cand_cap * sizeof(*cand));
+        }
+        cand[ncand++] = sb;
+    }
+
+    if (need_caps && ncand > 0 &&
+        (p->stage_live_count > MTL_STAGE_POOL_MAX ||
+         p->stage_live_bytes > byte_cap))
+    {
+        // Release largest candidates first until both caps are met (or only
+        // current/in-flight slots remain).
+        qsort(cand, ncand, sizeof(*cand), mtl_stage_capacity_cmp_desc);
+        for (size_t i = 0; i < ncand; i++) {
+            if (p->stage_live_count <= MTL_STAGE_POOL_MAX &&
+                p->stage_live_bytes <= byte_cap)
+            {
+                break;
+            }
+            mtl_stage_buf_release(p, cand[i]);
+            released = true;
+        }
+    }
+    pl_free(cand);
+
+    if (!idle && !released && ncand == 0) {
+        p->stage_noop_valid = true;
+        p->stage_noop_gen = p->current_gen;
+        p->stage_noop_signal = signal;
+        p->stage_noop_noncurrent = p->stage_noncurrent_count;
+    }
+
+    if (released)
+        mtl_stage_pool_compact(p);
 }
 
 // Reserve `size` bytes in a staging buffer usable by the current pending
@@ -88,6 +252,7 @@ static id<MTLBuffer> stage_buf_alloc(pl_gpu gpu, size_t size, size_t *offset)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
     size_t aligned = PL_ALIGN2(PL_MAX(size, (size_t) 1), MTL_STAGE_ALIGNMENT);
+    mtl_stage_pool_trim(p, false);
 
     // Append to a buffer already in use by the current pending command buffer.
     for (size_t i = 0; i < p->num_stage_bufs; i++) {
@@ -124,7 +289,7 @@ static id<MTLBuffer> stage_buf_alloc(pl_gpu gpu, size_t size, size_t *offset)
     }
     if (best) {
         best->used = aligned;
-        best->last_gen = p->current_gen;
+        mtl_stage_buf_mark_current(p, best);
         *offset = 0;
         return (__bridge id<MTLBuffer>) best->buf;
     }
@@ -161,10 +326,13 @@ static id<MTLBuffer> stage_buf_alloc(pl_gpu gpu, size_t size, size_t *offset)
         *reclaim = (struct mtl_stage_buf) {0};
     }
 
-    // Overprovision new staging buffers so subsequent planes/rows in the same
-    // batch append to the same buffer instead of allocating one per plane.
-    size_t doubled = aligned <= SIZE_MAX / 2 ? aligned * 2 : aligned;
-    size_t newcap = PL_MAX(doubled, (size_t) (64 << 10));
+    // Overprovision by up to min(aligned, MTL_STAGE_HEADROOM): small buffers
+    // get 2x capacity for appending subsequent planes/rows in the same batch,
+    // while large uploads add at most 1 MiB of headroom (or the aligned size
+    // if smaller). Enforce MTL_STAGE_MIN_CAPACITY as the floor.
+    size_t slack = PL_MIN(aligned, (size_t) MTL_STAGE_HEADROOM);
+    size_t newcap = aligned > SIZE_MAX - slack ? aligned : aligned + slack;
+    newcap = PL_MAX(newcap, (size_t) MTL_STAGE_MIN_CAPACITY);
     id<MTLBuffer> buf = [mtl_device(gpu)
         newBufferWithLength:newcap
                     options:MTLResourceStorageModeShared];
@@ -174,11 +342,13 @@ static id<MTLBuffer> stage_buf_alloc(pl_gpu gpu, size_t size, size_t *offset)
         return nil;
     }
     if (reclaim->buf)
-        [(__bridge id<MTLBuffer>) reclaim->buf release];
+        mtl_stage_buf_release(p, reclaim);
     reclaim->buf = (__bridge void *) buf; // +1 from newBuffer
     reclaim->capacity = newcap;
     reclaim->used = aligned;
     reclaim->last_gen = p->current_gen;
+    p->stage_live_count++;
+    p->stage_live_bytes += newcap;
     *offset = 0;
     return buf;
 }

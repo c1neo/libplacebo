@@ -1380,6 +1380,800 @@ static void metal_upload_tests(pl_gpu gpu)
     }
 }
 
+static void metal_upload_trim_tests(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+
+    pl_gpu_finish(gpu);
+    // Start from a clean staging pool so reuse/pointer checks are exact.
+    mtl_stage_pool_destroy(p);
+    struct mtl_upload_memory_stats base;
+    mtl_upload_memory_stats(p, &base);
+    REQUIRE(base.stage_bufs == 0 && base.stage_bytes == 0);
+
+    // ---------------- normal uploads reuse retained staging slots ----------
+    {
+        enum { W = 64, H = 64, SIZE = W * H * 4 };
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        uint8_t src[SIZE], out[SIZE];
+        for (int i = 0; i < SIZE; i++)
+            src[i] = (uint8_t) (i * 5 + 1);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = src,
+        )));
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats first;
+        mtl_upload_memory_stats(p, &first);
+        REQUIRE(first.stage_bufs == 1);
+        REQUIRE(first.stage_bytes > 0);
+        REQUIRE(first.stage_bytes <= MTL_STAGE_RETAINED_BUDGET);
+
+        struct mtl_stage_buf *slot = NULL;
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            if (p->stage_bufs[i].buf) {
+                REQUIRE(!slot);
+                slot = &p->stage_bufs[i];
+            }
+        }
+        REQUIRE(slot);
+        void *first_ptr = slot->buf;
+        size_t first_cap = slot->capacity;
+
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        REQUIRE_MEMEQ(src, out, sizeof(src));
+
+        // Second generation must reuse the same retained staging buffer and
+        // capacity (not merely stay within the same totals).
+        for (int i = 0; i < SIZE; i++)
+            src[i] = (uint8_t) (255 - i * 3);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = src,
+        )));
+        struct mtl_stage_buf *active = NULL;
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            struct mtl_stage_buf *sb = &p->stage_bufs[i];
+            if (sb->buf && sb->last_gen == p->current_gen) {
+                REQUIRE(!active);
+                active = sb;
+            }
+        }
+        REQUIRE(active);
+        REQUIRE(active->buf == first_ptr);
+        REQUIRE(active->capacity == first_cap);
+        REQUIRE(active->used == PL_ALIGN2((size_t) SIZE, 256));
+
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats second;
+        mtl_upload_memory_stats(p, &second);
+        REQUIRE(second.stage_bytes == first.stage_bytes);
+        REQUIRE(second.stage_bufs == first.stage_bufs);
+        REQUIRE(p->num_stage_bufs == 1);
+        REQUIRE(p->stage_bufs[0].buf == first_ptr);
+        REQUIRE(p->stage_bufs[0].capacity == first_cap);
+        memset(out, 0, sizeof(out));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        REQUIRE_MEMEQ(src, out, sizeof(src));
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: staging reuse pointer/capacity ok\n");
+    }
+
+    // ------- idle oversized-but-under-budget staging release via finish ---
+    {
+        enum { W = 256, H = 160, SIZE = (size_t) W * H * 4 };
+        uint8_t *src = pl_alloc(NULL, SIZE);
+        REQUIRE(src);
+        for (size_t i = 0; i < SIZE; i++)
+            src[i] = (uint8_t) (i * 7 + 3);
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats before;
+        mtl_upload_memory_stats(p, &before);
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = src,
+        )));
+        uint64_t gen = p->current_gen;
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_gen(p, gen, UINT64_MAX));
+        struct mtl_upload_memory_stats after_wait;
+        mtl_upload_memory_stats(p, &after_wait);
+        REQUIRE(after_wait.stage_bufs <= MTL_STAGE_POOL_MAX);
+        REQUIRE(after_wait.stage_bytes <= MTL_STAGE_RETAINED_BUDGET);
+        bool oversized_retained = false;
+        size_t oversized_cap = 0;
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            if (p->stage_bufs[i].buf &&
+                p->stage_bufs[i].capacity > MTL_STAGE_KEEP_SMALL)
+            {
+                oversized_retained = true;
+                oversized_cap = p->stage_bufs[i].capacity;
+            }
+        }
+        REQUIRE(oversized_retained);
+        REQUIRE(after_wait.stage_bytes > before.stage_bytes);
+
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats after_finish;
+        mtl_upload_memory_stats(p, &after_finish);
+        REQUIRE(after_finish.stage_bufs <= MTL_STAGE_POOL_MAX);
+        REQUIRE(after_finish.stage_bytes <= MTL_STAGE_RETAINED_BUDGET);
+        REQUIRE(after_finish.stage_bytes <= before.stage_bytes);
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            REQUIRE(!p->stage_bufs[i].buf ||
+                    p->stage_bufs[i].capacity <= MTL_STAGE_KEEP_SMALL);
+        }
+        uint8_t *out = pl_alloc(NULL, SIZE);
+        REQUIRE(out);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        REQUIRE_MEMEQ(src, out, SIZE);
+        pl_free(out);
+        pl_free(src);
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: idle oversized staging release ok (cap=%zu)\n",
+               oversized_cap);
+    }
+
+    // ------- many small completed buffers are bounded (idle + active) -----
+    {
+        enum { W = 256, H = 128, SIZE = W * H * 4 };
+        enum { UPLOADS = 40 };
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .host_readable = true,
+        ));
+        REQUIRE(tex);
+        uint8_t *src = pl_alloc(NULL, SIZE);
+        uint8_t *out = pl_alloc(NULL, SIZE);
+        REQUIRE(src && out);
+        memset(src, 0x19, SIZE);
+
+        // One uncommitted generation -> idle finish path must enforce both
+        // count and aggregate-byte caps for small (<= KEEP_SMALL) buffers.
+        pl_gpu_finish(gpu);
+        for (int i = 0; i < UPLOADS; i++) {
+            REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+                .tex = tex, .ptr = src,
+            )));
+        }
+        struct mtl_upload_memory_stats burst;
+        mtl_upload_memory_stats(p, &burst);
+        REQUIRE(burst.stage_bufs > MTL_STAGE_POOL_MAX);
+        REQUIRE(burst.stage_bytes > MTL_STAGE_RETAINED_BUDGET);
+        REQUIRE(p->cap_stage_bufs >= burst.stage_bufs);
+
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats idle_trimmed;
+        mtl_upload_memory_stats(p, &idle_trimmed);
+        REQUIRE(idle_trimmed.stage_bufs <= MTL_STAGE_POOL_MAX);
+        REQUIRE(idle_trimmed.stage_bytes <= MTL_STAGE_RETAINED_BUDGET);
+        REQUIRE(p->cap_stage_bufs <= MTL_STAGE_POOL_MAX);
+        memset(out, 0, SIZE);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        REQUIRE_MEMEQ(src, out, SIZE);
+
+        // Second batch -> automatic active trim after generation wait must
+        // enforce the same caps without waiting for pl_gpu_finish().
+        memset(src, 0x73, SIZE);
+        for (int i = 0; i < UPLOADS; i++) {
+            REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+                .tex = tex, .ptr = src,
+            )));
+        }
+        struct mtl_upload_memory_stats burst2;
+        mtl_upload_memory_stats(p, &burst2);
+        REQUIRE(burst2.stage_bufs > MTL_STAGE_POOL_MAX);
+        REQUIRE(burst2.stage_bytes > MTL_STAGE_RETAINED_BUDGET);
+        uint64_t gen = p->current_gen;
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_gen(p, gen, UINT64_MAX));
+        struct mtl_upload_memory_stats active_trimmed;
+        mtl_upload_memory_stats(p, &active_trimmed);
+        REQUIRE(active_trimmed.stage_bufs <= MTL_STAGE_POOL_MAX);
+        REQUIRE(active_trimmed.stage_bytes <= MTL_STAGE_RETAINED_BUDGET);
+        REQUIRE(p->cap_stage_bufs <= MTL_STAGE_POOL_MAX);
+        memset(out, 0, SIZE);
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = out,
+        )));
+        REQUIRE_MEMEQ(src, out, SIZE);
+
+        pl_free(src);
+        pl_free(out);
+        pl_tex_destroy(gpu, &tex);
+        printf("metal: %d small staging uploads bounded idle+active ok\n",
+               UPLOADS);
+    }
+
+    // ---------------- oversized staging is trimmed after large job ---------
+    {
+        enum { W = 4096, H = 4096, SIZE = (size_t) W * H * 4 };
+        uint8_t *src = pl_alloc(NULL, SIZE);
+        REQUIRE(src);
+        memset(src, 0x5a, SIZE);
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                for (int c = 0; c < 4; c++) {
+                    src[((size_t) y * W + x) * 4 + c] =
+                        (uint8_t) (y * 31 + x * 7 + c * 13);
+                }
+            }
+        }
+        pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+            .w = W, .h = H, .format = rgba8,
+            .host_writable = true, .blit_src = true, .sampleable = true,
+        ));
+        REQUIRE(tex);
+        id<MTLTexture> mt = (__bridge id<MTLTexture>)
+            ((struct pl_tex_metal *) PL_PRIV(tex))->tex;
+        REQUIRE(mt.storageMode == MTLStorageModePrivate);
+
+        pl_gpu_finish(gpu);
+        mtl_upload_memory_stats(p, &base);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = tex, .ptr = src,
+        )));
+        struct mtl_upload_memory_stats during;
+        mtl_upload_memory_stats(p, &during);
+        REQUIRE(during.stage_bytes >= SIZE);
+        REQUIRE(during.stage_bytes > base.stage_bytes);
+        REQUIRE(during.stage_bytes <=
+                SIZE + MTL_STAGE_HEADROOM + MTL_STAGE_ALIGNMENT +
+                base.stage_bytes);
+
+        struct mtl_stage_buf *big_slot = NULL;
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            struct mtl_stage_buf *sb = &p->stage_bufs[i];
+            if (sb->buf && sb->last_gen == p->current_gen) {
+                REQUIRE(!big_slot);
+                big_slot = sb;
+            }
+        }
+        REQUIRE(big_slot);
+        void *big_ptr = big_slot->buf;
+        size_t big_cap = big_slot->capacity;
+
+        // Non-idle trim must not release the uncommitted current generation,
+        // though it may drop completed non-current slots while over budget.
+        mtl_upload_memory_trim(p, false);
+        struct mtl_upload_memory_stats pending;
+        mtl_upload_memory_stats(p, &pending);
+        REQUIRE(pending.stage_bytes >= SIZE);
+        REQUIRE(pending.stage_bytes <= during.stage_bytes);
+        bool big_preserved = false;
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            struct mtl_stage_buf *sb = &p->stage_bufs[i];
+            if (sb->buf == big_ptr) {
+                REQUIRE(sb->last_gen == p->current_gen);
+                REQUIRE(sb->capacity == big_cap);
+                big_preserved = true;
+            }
+        }
+        REQUIRE(big_preserved);
+
+        uint64_t upload_gen = p->current_gen;
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_gen(p, upload_gen, UINT64_MAX));
+        // Automatic wait-time trim must already have bounded the pool here;
+        // inspect before any extra explicit trim can mask it.
+        struct mtl_upload_memory_stats trimmed;
+        mtl_upload_memory_stats(p, &trimmed);
+        REQUIRE(trimmed.stage_bytes < SIZE);
+        REQUIRE(trimmed.stage_bufs <= MTL_STAGE_POOL_MAX);
+        REQUIRE(trimmed.stage_bytes <= MTL_STAGE_RETAINED_BUDGET);
+        REQUIRE(trimmed.stage_bytes <= base.stage_bytes);
+        mtl_upload_memory_trim(p, false);
+        struct mtl_upload_memory_stats trimmed_again;
+        mtl_upload_memory_stats(p, &trimmed_again);
+        REQUIRE(trimmed_again.stage_bytes == trimmed.stage_bytes);
+        REQUIRE(trimmed_again.stage_bufs == trimmed.stage_bufs);
+
+        // The upload itself must still have produced the right texture data.
+        pl_tex crop = pl_tex_create(gpu, pl_tex_params(
+            .w = 4, .h = 4, .format = rgba8,
+            .blit_dst = true, .host_readable = true,
+        ));
+        REQUIRE(crop);
+        pl_tex_blit(gpu, pl_tex_blit_params(
+            .src = tex, .dst = crop,
+            .src_rc = { .x1 = 4, .y1 = 4, .z1 = 1 },
+            .dst_rc = { .x1 = 4, .y1 = 4, .z1 = 1 },
+        ));
+        uint8_t out[4 * 4 * 4] = { 0 };
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = crop, .ptr = out,
+        )));
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                REQUIRE_MEMEQ(&out[(y * 4 + x) * 4],
+                              &src[((size_t) y * W + x) * 4], 4);
+            }
+        }
+        pl_tex_destroy(gpu, &crop);
+        pl_tex_destroy(gpu, &tex);
+        pl_free(src);
+        printf("metal: large staging upload trimmed ok\n");
+    }
+
+    // ---------------- streaming rings retain small slots, trim excess ------
+    {
+        pl_tex target = pl_tex_create(gpu, pl_tex_params(
+            .w = 4, .h = 4, .format = rgba8, .blit_dst = true,
+        ));
+        REQUIRE(target);
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats before_stream;
+        mtl_upload_memory_stats(p, &before_stream);
+
+        uint8_t small[2048];
+        memset(small, 0x24, sizeof(small));
+        pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        size_t off1 = 0, off2 = 0;
+        void *b1 = mtl_stream_upload(gpu, &p->vbuf, small, sizeof(small), &off1);
+        void *b2 = mtl_stream_upload(gpu, &p->vbuf, small, sizeof(small), &off2);
+        REQUIRE(b1 && b2);
+        REQUIRE(b1 == b2);
+        REQUIRE(off1 == 0);
+        REQUIRE(off2 == PL_ALIGN2(sizeof(small), 256));
+        size_t small_slot_size = 0;
+        bool found_small = false;
+        for (size_t i = 0; i < p->vbuf.num_slots; i++) {
+            if (p->vbuf.slots[i].buf == b1) {
+                small_slot_size = p->vbuf.slots[i].size;
+                found_small = true;
+                break;
+            }
+        }
+        REQUIRE(found_small);
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats retained;
+        mtl_upload_memory_stats(p, &retained);
+        REQUIRE(p->vbuf.num_slots >= 1);
+        REQUIRE(p->vbuf.num_slots <= MTL_STREAM_BASE_SLOTS);
+        REQUIRE(p->vbuf.cap_slots <= MTL_STREAM_BASE_SLOTS);
+        REQUIRE(retained.stream_bytes <=
+                2 * (size_t) MTL_STREAM_BASE_SLOTS * MTL_STREAM_KEEP_SMALL);
+
+        // Next small generation must reuse the exact retained MTLBuffer/cap.
+        // Select b1's slot explicitly in case other small slots remain warm.
+        unsigned b1_slot = 0;
+        bool found_b1 = false;
+        for (size_t i = 0; i < p->vbuf.num_slots; i++) {
+            if (p->vbuf.slots[i].buf == b1) {
+                b1_slot = (unsigned) i;
+                found_b1 = true;
+                break;
+            }
+        }
+        REQUIRE(found_b1);
+        p->vbuf.next = b1_slot;
+        pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        size_t off3 = 0;
+        void *b3 = mtl_stream_upload(gpu, &p->vbuf, small, sizeof(small), &off3);
+        REQUIRE(b3 == b1);
+        REQUIRE(off3 == 0);
+        bool reused_small = false;
+        for (size_t i = 0; i < p->vbuf.num_slots; i++) {
+            if (p->vbuf.slots[i].buf == b1) {
+                REQUIRE(p->vbuf.slots[i].size == small_slot_size);
+                reused_small = true;
+                break;
+            }
+        }
+        REQUIRE(reused_small);
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats retained2;
+        mtl_upload_memory_stats(p, &retained2);
+        REQUIRE(retained2.stream_bytes == retained.stream_bytes);
+
+        // Force the ring past its baseline and above the stream byte budget
+        // in one uncommitted generation; non-idle trim must preserve it.
+        enum { PENDING_CHUNKS = 17, PENDING_CHUNK = 1024 * 1024 };
+        uint8_t *pchunk = pl_alloc(NULL, PENDING_CHUNK);
+        REQUIRE(pchunk);
+        memset(pchunk, 0x42, PENDING_CHUNK);
+        pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        for (int i = 0; i < PENDING_CHUNKS; i++) {
+            size_t off = 0;
+            REQUIRE(mtl_stream_upload(gpu, &p->ibuf, pchunk, PENDING_CHUNK,
+                                      &off));
+        }
+        struct mtl_upload_memory_stats grown;
+        mtl_upload_memory_stats(p, &grown);
+        REQUIRE(p->ibuf.num_slots > MTL_STREAM_BASE_SLOTS);
+        REQUIRE(grown.stream_bytes > MTL_STREAM_POOL_BUDGET);
+        REQUIRE(grown.stream_slots > MTL_STREAM_BASE_SLOTS);
+
+        mtl_upload_memory_trim(p, false);
+        struct mtl_upload_memory_stats grown_pending;
+        mtl_upload_memory_stats(p, &grown_pending);
+        REQUIRE(grown_pending.stream_bytes == grown.stream_bytes);
+        REQUIRE(grown_pending.stream_slots == grown.stream_slots);
+        REQUIRE(p->ibuf.num_slots >= PENDING_CHUNKS);
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats shrunk;
+        mtl_upload_memory_stats(p, &shrunk);
+        REQUIRE(p->ibuf.num_slots <= MTL_STREAM_BASE_SLOTS);
+        REQUIRE(p->ibuf.cap_slots <= MTL_STREAM_BASE_SLOTS);
+        REQUIRE(shrunk.stream_slots < grown.stream_slots);
+        REQUIRE(shrunk.stream_bytes <=
+                2 * (size_t) MTL_STREAM_BASE_SLOTS * MTL_STREAM_KEEP_SMALL);
+        pl_free(pchunk);
+
+        // A large single streaming buffer is released after completion.
+        enum { BIG = 512 * 1024 };
+        uint8_t *large = pl_alloc(NULL, BIG);
+        REQUIRE(large);
+        memset(large, 0x33, BIG);
+        mtl_upload_memory_stats(p, &before_stream);
+        pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        size_t big_off = 0;
+        REQUIRE(mtl_stream_upload(gpu, &p->vbuf, large, BIG, &big_off));
+        struct mtl_upload_memory_stats during_big;
+        mtl_upload_memory_stats(p, &during_big);
+        REQUIRE(during_big.stream_bytes >= BIG);
+        mtl_upload_memory_trim(p, false);
+        struct mtl_upload_memory_stats big_pending;
+        mtl_upload_memory_stats(p, &big_pending);
+        REQUIRE(big_pending.stream_bytes == during_big.stream_bytes);
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats after_big;
+        mtl_upload_memory_stats(p, &after_big);
+        REQUIRE(after_big.stream_bytes < during_big.stream_bytes);
+        REQUIRE(after_big.stream_bytes <= before_stream.stream_bytes);
+        REQUIRE(after_big.stream_bytes <=
+                2 * (size_t) MTL_STREAM_BASE_SLOTS * MTL_STREAM_KEEP_SMALL);
+
+        // Streaming data above MTL_STREAM_POOL_BUDGET is trimmed as soon as
+        // its generation completes, without waiting for an idle finish.
+        enum { STREAM_HUGE = MTL_STREAM_POOL_BUDGET + (512 * 1024) };
+        uint8_t *huge = pl_alloc(NULL, STREAM_HUGE);
+        REQUIRE(huge);
+        memset(huge, 0x77, STREAM_HUGE);
+        pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        uint64_t huge_gen = p->current_gen;
+        size_t huge_off = 0;
+        REQUIRE(mtl_stream_upload(gpu, &p->vbuf, huge, STREAM_HUGE,
+                                  &huge_off));
+        struct mtl_upload_memory_stats during_huge;
+        mtl_upload_memory_stats(p, &during_huge);
+        REQUIRE(during_huge.stream_bytes >= STREAM_HUGE);
+        pl_gpu_flush(gpu);
+        REQUIRE(metal_wait_gen(p, huge_gen, UINT64_MAX));
+        struct mtl_upload_memory_stats after_huge;
+        mtl_upload_memory_stats(p, &after_huge);
+        REQUIRE(after_huge.stream_bytes <= MTL_STREAM_POOL_BUDGET);
+        pl_gpu_finish(gpu);
+        pl_free(huge);
+
+        // Two generations in flight, with live stream bytes above the budget:
+        // gen A creates two slots (total <= budget so flush trim keeps them);
+        // gen B reuses/grows one slot, leaving the other gen A slot plus the
+        // larger gen B slot, exceeding MTL_STREAM_POOL_BUDGET. Active trim
+        // must preserve current and completed-under-budget slots.
+        enum { GEN_A_CHUNK = 8 * 1024 * 1024,
+               GEN_B_CHUNK = 9 * 1024 * 1024 };
+        uint8_t *gen_data = pl_alloc(NULL, GEN_B_CHUNK);
+        REQUIRE(gen_data);
+        memset(gen_data, 0x55, GEN_B_CHUNK);
+        pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        size_t gen_a_off = 0;
+        REQUIRE(mtl_stream_upload(gpu, &p->ibuf, gen_data, GEN_A_CHUNK,
+                                  &gen_a_off));
+        REQUIRE(mtl_stream_upload(gpu, &p->ibuf, gen_data, GEN_A_CHUNK,
+                                  &gen_a_off));
+        pl_gpu_flush(gpu);
+        pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        size_t gen_b_off = 0;
+        REQUIRE(mtl_stream_upload(gpu, &p->ibuf, gen_data, GEN_B_CHUNK,
+                                  &gen_b_off));
+        struct mtl_upload_memory_stats gen_mid;
+        mtl_upload_memory_stats(p, &gen_mid);
+        REQUIRE(gen_mid.stream_bytes > MTL_STREAM_POOL_BUDGET);
+        mtl_upload_memory_trim(p, false);
+        struct mtl_upload_memory_stats gen_after;
+        mtl_upload_memory_stats(p, &gen_after);
+        REQUIRE(gen_after.stream_bytes == gen_mid.stream_bytes);
+        REQUIRE(gen_after.stream_slots == gen_mid.stream_slots);
+        pl_gpu_finish(gpu);
+        struct mtl_upload_memory_stats gen_final;
+        mtl_upload_memory_stats(p, &gen_final);
+        REQUIRE(p->ibuf.num_slots <= MTL_STREAM_BASE_SLOTS);
+        REQUIRE(gen_final.stream_bytes <=
+                2 * (size_t) MTL_STREAM_BASE_SLOTS * MTL_STREAM_KEEP_SMALL);
+        pl_free(gen_data);
+
+        // A real render pass drawing from inline vertex data must work after
+        // the streaming ring has been trimmed back to its baseline.
+        pl_gpu_finish(gpu);
+        enum { DW = 8, DH = 8 };
+        pl_tex draw_target = pl_tex_create(gpu, pl_tex_params(
+            .w = DW, .h = DH, .format = rgba8,
+            .renderable = true, .blit_dst = true, .host_readable = true,
+        ));
+        REQUIRE(draw_target);
+        pl_pass draw_pass = metal_simple_pass(gpu);
+        REQUIRE(draw_pass);
+        static const float verts[6] = { -1, -1,  3, -1,  -1, 3 };
+        pl_pass_run(gpu, pl_pass_run_params(
+            .pass = draw_pass,
+            .target = draw_target,
+            .vertex_count = 3,
+            .vertex_data = verts,
+            .viewport = { 0, 0, DW, DH },
+            .scissors = { 0, 0, DW, DH },
+        ));
+        uint8_t draw_out[DW * DH * 4] = { 0 };
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = draw_target, .ptr = draw_out,
+        )));
+        for (int i = 0; i < DW * DH; i++) {
+            const uint8_t *px = &draw_out[i * 4];
+            REQUIRE(abs((int) px[0] - 64) <= 2);
+            REQUIRE(abs((int) px[1] - 128) <= 2);
+            REQUIRE(abs((int) px[2] - 191) <= 2);
+            REQUIRE(px[3] == 255);
+        }
+        // Indexed draw also consumes the trimmed index ring.
+        pl_tex_clear(gpu, draw_target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        static const uint16_t indices[3] = { 0, 1, 2 };
+        pl_pass_run(gpu, pl_pass_run_params(
+            .pass = draw_pass,
+            .target = draw_target,
+            .vertex_count = 3,
+            .vertex_data = verts,
+            .index_data = indices,
+            .index_fmt = PL_INDEX_UINT16,
+            .viewport = { 0, 0, DW, DH },
+            .scissors = { 0, 0, DW, DH },
+        ));
+        memset(draw_out, 0, sizeof(draw_out));
+        REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
+            .tex = draw_target, .ptr = draw_out,
+        )));
+        for (int i = 0; i < DW * DH; i++) {
+            const uint8_t *px = &draw_out[i * 4];
+            REQUIRE(abs((int) px[0] - 64) <= 2);
+            REQUIRE(abs((int) px[1] - 128) <= 2);
+            REQUIRE(abs((int) px[2] - 191) <= 2);
+            REQUIRE(px[3] == 255);
+        }
+        pl_pass_destroy(gpu, &draw_pass);
+        pl_tex_destroy(gpu, &draw_target);
+
+        pl_free(large);
+        pl_tex_destroy(gpu, &target);
+        printf("metal: streaming ring trim + pending safety + draw ok\n");
+    }
+
+    pl_gpu_finish(gpu);
+    struct mtl_upload_memory_stats final;
+    mtl_upload_memory_stats(p, &final);
+    REQUIRE(final.stage_bufs <= MTL_STAGE_POOL_MAX);
+    REQUIRE(final.stage_bytes <= MTL_STAGE_RETAINED_BUDGET);
+    REQUIRE(final.stream_bytes <=
+            2 * (size_t) MTL_STREAM_BASE_SLOTS * MTL_STREAM_KEEP_SMALL);
+    printf("metal: upload memory trim tests ok\n");
+}
+
+static void metal_upload_trim_completion_test(pl_log log)
+{
+    pl_metal m = pl_metal_create(log, NULL);
+    if (!m) {
+        printf("metal: no Metal device for completion trim test - skipping\n");
+        return;
+    }
+    pl_gpu gpu = m->gpu;
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
+    REQUIRE(ev);
+    pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+    REQUIRE(rgba8);
+
+    // A completed over-budget staging buffer must be released while a live
+    // current-generation staging buffer is retained.
+    {
+        enum { OLD_W = 512, OLD_H = 512,
+               NEW_W = 1024, NEW_H = 512 };
+        size_t old_size = (size_t) OLD_W * OLD_H * 4;
+        size_t new_size = (size_t) NEW_W * NEW_H * 4;
+        uint8_t *old_src = pl_alloc(NULL, old_size);
+        uint8_t *new_src = pl_alloc(NULL, new_size);
+        REQUIRE(old_src && new_src);
+        memset(old_src, 0x31, old_size);
+        memset(new_src, 0x72, new_size);
+
+        pl_tex old_tex = pl_tex_create(gpu, pl_tex_params(
+            .w = OLD_W, .h = OLD_H, .format = rgba8,
+            .host_writable = true,
+        ));
+        pl_tex new_tex = pl_tex_create(gpu, pl_tex_params(
+            .w = NEW_W, .h = NEW_H, .format = rgba8,
+            .host_writable = true,
+        ));
+        REQUIRE(old_tex && new_tex);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = old_tex, .ptr = old_src,
+        )));
+        REQUIRE(p->stage_live_count == 1);
+        REQUIRE(p->stage_live_bytes > MTL_STAGE_RETAINED_BUDGET);
+        void *old_ptr = p->stage_bufs[0].buf;
+        uint64_t old_gen = p->current_gen;
+        REQUIRE(metal_advance_cmd_buffer(p, false));
+        REQUIRE(p->current_gen == old_gen + 1);
+        REQUIRE([ev waitUntilSignaledValue:old_gen timeoutMS:5000]);
+        REQUIRE(p->stage_noncurrent_count == p->stage_live_count);
+
+        // Temporarily treat the old slot as current so allocating the new
+        // slot does not trim it before both coexist.
+        p->stage_bufs[0].last_gen = p->current_gen;
+        p->stage_noncurrent_count = 0;
+        p->stage_noop_valid = false;
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = new_tex, .ptr = new_src,
+        )));
+        REQUIRE(p->stage_live_count == 2);
+        struct mtl_stage_buf *old_slot = NULL, *cur_slot = NULL;
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            struct mtl_stage_buf *sb = &p->stage_bufs[i];
+            if (!sb->buf)
+                continue;
+            if (sb->buf == old_ptr)
+                old_slot = sb;
+            else
+                cur_slot = sb;
+        }
+        REQUIRE(old_slot && cur_slot);
+        REQUIRE(cur_slot->last_gen == p->current_gen);
+        void *cur_ptr = cur_slot->buf;
+        size_t cur_cap = cur_slot->capacity;
+        // Restore old slot as completed non-current: both over-budget old and
+        // live current now exist together.
+        old_slot->last_gen = old_gen;
+        size_t noncur = 0;
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            if (p->stage_bufs[i].buf &&
+                p->stage_bufs[i].last_gen != p->current_gen)
+                noncur++;
+        }
+        p->stage_noncurrent_count = noncur;
+        REQUIRE(noncur == 1);
+        p->stage_noop_valid = false;
+
+        mtl_upload_memory_trim(p, false);
+        bool found_old = false, found_cur = false;
+        for (size_t i = 0; i < p->num_stage_bufs; i++) {
+            struct mtl_stage_buf *sb = &p->stage_bufs[i];
+            if (!sb->buf)
+                continue;
+            if (sb->buf == old_ptr)
+                found_old = true;
+            if (sb->buf == cur_ptr) {
+                found_cur = true;
+                REQUIRE(sb->last_gen == p->current_gen);
+                REQUIRE(sb->capacity == cur_cap);
+            }
+        }
+        REQUIRE(!found_old);
+        REQUIRE(found_cur);
+        struct mtl_upload_memory_stats out;
+        mtl_upload_memory_stats(p, &out);
+        REQUIRE(out.stage_bufs == 1);
+        REQUIRE(out.stage_bytes == cur_cap);
+        REQUIRE(p->stage_noncurrent_count == 0);
+
+        pl_gpu_finish(gpu);
+        mtl_upload_memory_stats(p, &out);
+        REQUIRE(out.stage_bufs == 0);
+        REQUIRE(out.stage_bytes == 0);
+        pl_tex_destroy(gpu, &old_tex);
+        pl_tex_destroy(gpu, &new_tex);
+        pl_free(old_src);
+        pl_free(new_src);
+    }
+
+    // Same guard for stream rings: a completed over-budget slot is released
+    // while a live current-generation slot survives.
+    {
+        pl_tex target = pl_tex_create(gpu, pl_tex_params(
+            .w = 4, .h = 4, .format = rgba8, .blit_dst = true,
+        ));
+        REQUIRE(target);
+        enum { CUR_SIZE = 1024 * 1024 };
+        size_t old_size = MTL_STREAM_POOL_BUDGET + CUR_SIZE;
+        uint8_t *old_src = pl_alloc(NULL, old_size);
+        uint8_t *cur_src = pl_alloc(NULL, CUR_SIZE);
+        REQUIRE(old_src && cur_src);
+        memset(old_src, 0x44, old_size);
+        memset(cur_src, 0x66, CUR_SIZE);
+
+        pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+        size_t old_off = 0;
+        REQUIRE(mtl_stream_upload(gpu, &p->ibuf, old_src, old_size,
+                                  &old_off));
+        REQUIRE(p->ibuf.live_slots == 1);
+        REQUIRE(p->ibuf.live_bytes >= old_size);
+        void *old_ptr = p->ibuf.slots[0].buf;
+        uint64_t old_gen = p->current_gen;
+        REQUIRE(metal_advance_cmd_buffer(p, false));
+        REQUIRE(p->current_gen == old_gen + 1);
+        REQUIRE([ev waitUntilSignaledValue:old_gen timeoutMS:5000]);
+
+        struct mtl_stream_slot *old_slot = NULL;
+        for (size_t i = 0; i < p->ibuf.num_slots; i++) {
+            if (p->ibuf.slots[i].buf == old_ptr)
+                old_slot = &p->ibuf.slots[i];
+        }
+        REQUIRE(old_slot);
+        // Temporarily mark old slot current so the new upload allocates a
+        // second distinct slot instead of reusing the old buffer.
+        old_slot->last_gen = p->current_gen;
+        size_t cur_off = 0;
+        REQUIRE(mtl_stream_upload(gpu, &p->ibuf, cur_src, CUR_SIZE,
+                                  &cur_off));
+        REQUIRE(p->ibuf.live_slots == 2);
+        REQUIRE(p->ibuf.live_bytes > MTL_STREAM_POOL_BUDGET);
+        struct mtl_stream_slot *cur_slot = NULL;
+        for (size_t i = 0; i < p->ibuf.num_slots; i++) {
+            struct mtl_stream_slot *slot = &p->ibuf.slots[i];
+            if (slot->buf && slot->buf != old_ptr)
+                cur_slot = slot;
+        }
+        REQUIRE(cur_slot);
+        void *cur_ptr = cur_slot->buf;
+        size_t cur_size = cur_slot->size;
+        old_slot->last_gen = old_gen;
+        // Encode pending work so finish advances past the current slot's gen.
+        pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
+
+        mtl_upload_memory_trim(p, false);
+        bool found_old = false, found_cur = false;
+        for (size_t i = 0; i < p->ibuf.num_slots; i++) {
+            struct mtl_stream_slot *slot = &p->ibuf.slots[i];
+            if (!slot->buf)
+                continue;
+            if (slot->buf == old_ptr)
+                found_old = true;
+            if (slot->buf == cur_ptr) {
+                found_cur = true;
+                REQUIRE(slot->last_gen == p->current_gen);
+                REQUIRE(slot->size == cur_size);
+            }
+        }
+        REQUIRE(!found_old);
+        REQUIRE(found_cur);
+        REQUIRE(p->ibuf.live_slots == 1);
+        REQUIRE(p->ibuf.live_bytes == cur_size);
+
+        pl_gpu_finish(gpu);
+        REQUIRE(p->ibuf.live_slots == 0);
+        REQUIRE(p->ibuf.live_bytes == 0);
+        pl_tex_destroy(gpu, &target);
+        pl_free(old_src);
+        pl_free(cur_src);
+    }
+
+    pl_metal_destroy(&m);
+    printf("metal: completed over-budget vs live current trim ok\n");
+}
+
 struct metal_cb_ctx {
     int count;
 };
@@ -2914,6 +3708,10 @@ int main()
 
     // ---- upload paths: private storage, buffer source, 3D pitches ----
     metal_upload_tests(gpu);
+
+    // ---- temporary upload memory budgets/trimming ----
+    metal_upload_trim_tests(gpu);
+    metal_upload_trim_completion_test(log);
 
     // ---- deferred upload callbacks and resource retention ----
     metal_callback_tests(gpu);

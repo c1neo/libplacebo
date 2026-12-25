@@ -46,9 +46,48 @@ struct mtl_stream_slot {
 
 struct mtl_stream_buf {
     struct mtl_stream_slot *slots; // usually a small 3-slot generation ring
-    size_t num_slots;
+    size_t num_slots; // array length including empty holes
     size_t cap_slots;
+    size_t live_slots; // non-empty slots
+    size_t live_bytes; // sum of live slot buffer sizes
     unsigned next;  // round-robin slot selection hint
+};
+
+// ---- temporary upload memory policy -------------------------------------
+//
+// Staging buffers and streaming VBO/IBO slots are retained across generations
+// to avoid per-frame allocation churn, but only up to bounded counts/bytes:
+//  - Staging buffers: idle finish releases completed buffers larger than
+//    MTL_STAGE_KEEP_SMALL, and both idle and active trims drop completed
+//    non-current buffers until live count <= MTL_STAGE_POOL_MAX and live bytes
+//    <= MTL_STAGE_RETAINED_BUDGET (min(POOL_BUDGET, MAX*KEEP_SMALL)).
+//    Current-generation and in-flight buffers are never released.
+//  - Streaming VBO/IBO rings: idle finish releases completed buffers larger
+//    than MTL_STREAM_KEEP_SMALL and reduces live slots to
+//    MTL_STREAM_BASE_SLOTS; active trims reduce completed slot bytes to
+//    MTL_STREAM_POOL_BUDGET while preserving current/in-flight slots.
+//  - Trim compacts slot/buffer arrays; the idle paths also shrink array
+//    capacity back toward the retained live count.
+#define MTL_STAGE_POOL_MAX            6
+#define MTL_STAGE_KEEP_SMALL   (256u << 10)
+#define MTL_STAGE_POOL_BUDGET  (64u << 20)
+#define MTL_STAGE_RETAINED_BUDGET                                      \
+    PL_MIN((size_t) MTL_STAGE_POOL_BUDGET,                             \
+           (size_t) MTL_STAGE_POOL_MAX * MTL_STAGE_KEEP_SMALL)
+#define MTL_STAGE_ALIGNMENT    256
+#define MTL_STAGE_MIN_CAPACITY (64u << 10)
+#define MTL_STAGE_HEADROOM     (1u << 20)
+#define MTL_STREAM_BASE_SLOTS         3
+#define MTL_STREAM_KEEP_SMALL  (256u << 10)
+#define MTL_STREAM_POOL_BUDGET (16u << 20)
+
+// Internal introspection for trim/regression tests.
+struct mtl_upload_memory_stats {
+    size_t stage_bufs;       // live pooled staging buffers
+    size_t stage_bytes;      // sum of their capacities
+    size_t stream_slots;     // live VBO+IBO ring slots (holes excluded)
+    size_t stream_cap_slots; // allocated VBO+IBO slot-array capacity
+    size_t stream_bytes;     // sum of live VBO+IBO slot buffer sizes
 };
 
 // Pooled shared-storage staging buffer used to feed texture upload blits.
@@ -136,8 +175,15 @@ struct pl_gpu_metal {
 
     // Reusable staging buffers for asynchronous texture uploads (gpu_tex.m).
     struct mtl_stage_buf *stage_bufs;
-    size_t num_stage_bufs;
+    size_t num_stage_bufs; // array length including empty holes
     size_t cap_stage_bufs;
+    size_t stage_live_count; // live entries in stage_bufs (fast-path check)
+    size_t stage_live_bytes; // sum of live entry capacities
+    size_t stage_noncurrent_count; // live entries with last_gen != current_gen
+    bool stage_noop_valid; // active trim found no eligible completed entries
+    uint64_t stage_noop_gen;
+    uint64_t stage_noop_signal;
+    size_t stage_noop_noncurrent;
 
     // Live external-texture caches/entries (tex_cache.m), invalidated when
     // the gpu is destroyed.
@@ -328,6 +374,17 @@ void    mtl_drain_callbacks(pl_gpu gpu);
 
 // Release all pooled upload staging buffers (gpu_tex.m).
 void    mtl_stage_pool_destroy(struct pl_gpu_metal *p);
+void    mtl_stage_pool_generation_advanced(struct pl_gpu_metal *p);
+
+// Trim completed staging buffers: idle releases oversized entries, otherwise
+// enforces the completed-buffer byte budget without touching current-gen work.
+void    mtl_stage_pool_trim(struct pl_gpu_metal *p, bool idle);
+
+// Trim pooled staging buffers + streaming VBO/IBO rings (gpu.m/gpu_tex.m).
+// `idle` performs the strict finish-time trim; false only enforces budgets.
+void    mtl_upload_memory_trim(struct pl_gpu_metal *p, bool idle);
+void    mtl_upload_memory_stats(struct pl_gpu_metal *p,
+                                struct mtl_upload_memory_stats *out);
 
 // Streaming buffer upload helper (gpu_pass.m / gpu_tex.m).
 void   *mtl_stream_upload(pl_gpu gpu, struct mtl_stream_buf *stream,

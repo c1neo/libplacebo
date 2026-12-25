@@ -270,6 +270,7 @@ bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
         [cb release];
         p->pending_cb = (__bridge void *) next;
         p->current_gen++;
+        mtl_stage_pool_generation_advanced(p);
         return true;
     }
 }
@@ -282,8 +283,10 @@ bool metal_wait_gen(struct pl_gpu_metal *p, uint64_t gen, uint64_t timeout)
         return false;
 
     id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>) p->sync_event;
-    if (event.signaledValue >= gen)
+    if (event.signaledValue >= gen) {
+        mtl_upload_memory_trim(p, false);
         return true;
+    }
 
     if (gen >= p->current_gen && p->pending_work)
         metal_advance_cmd_buffer(p, false);
@@ -304,10 +307,18 @@ bool metal_wait_gen(struct pl_gpu_metal *p, uint64_t gen, uint64_t timeout)
             pl_err(p->log, "Metal command buffer failed, abandoning wait");
         return false;
     }
-    return event.signaledValue >= gen;
+    bool done = event.signaledValue >= gen;
+    if (done)
+        mtl_upload_memory_trim(p, false);
+    return done;
 }
 
 // ---- streaming buffers (inline vertex/index data) ------------------------
+//
+// Slots are recycled across generations and grow to fit the current upload.
+// mtl_stream_buf_trim() caps retained memory: active flushes enforce the
+// completed-slot budget, while the idle (finish) path drops oversized buffers
+// and excess ring slots/capacity, retaining only small baseline slots.
 
 static void mtl_stream_buf_destroy(struct mtl_stream_buf *stream)
 {
@@ -318,11 +329,12 @@ static void mtl_stream_buf_destroy(struct mtl_stream_buf *stream)
     pl_free(stream->slots);
     stream->slots = NULL;
     stream->num_slots = stream->cap_slots = 0;
+    stream->live_slots = stream->live_bytes = 0;
     stream->next = 0;
 }
 
 static bool mtl_stream_slot_reusable(struct pl_gpu_metal *p,
-                                     struct mtl_stream_slot *slot)
+                                     const struct mtl_stream_slot *slot)
 {
     if (!slot->buf || !slot->last_gen)
         return true;
@@ -330,6 +342,196 @@ static bool mtl_stream_slot_reusable(struct pl_gpu_metal *p,
         return false;
     id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>) p->sync_event;
     return ev && ev.signaledValue >= slot->last_gen;
+}
+
+static bool mtl_stream_slot_completed(struct pl_gpu_metal *p,
+                                      const struct mtl_stream_slot *slot)
+{
+    if (!slot->buf || slot->last_gen == p->current_gen)
+        return false;
+    return mtl_stream_slot_reusable(p, slot);
+}
+
+static bool mtl_stream_slot_completed_noncurrent(struct pl_gpu_metal *p,
+                                                  const struct mtl_stream_slot *slot)
+{
+    return slot->buf && slot->last_gen != p->current_gen &&
+           mtl_stream_slot_completed(p, slot);
+}
+
+static void mtl_stream_slot_release(struct mtl_stream_buf *stream,
+                                    struct mtl_stream_slot *slot)
+{
+    if (!slot->buf)
+        return;
+    [(__bridge id<MTLBuffer>) slot->buf release];
+    if (stream->live_slots)
+        stream->live_slots--;
+    if (stream->live_bytes >= slot->size)
+        stream->live_bytes -= slot->size;
+    else
+        stream->live_bytes = 0;
+    *slot = (struct mtl_stream_slot) {0};
+}
+
+static int mtl_stream_size_cmp_desc(const void *a, const void *b)
+{
+    const struct mtl_stream_slot *sa = *(const struct mtl_stream_slot * const *) a;
+    const struct mtl_stream_slot *sb = *(const struct mtl_stream_slot * const *) b;
+    if (sa->size < sb->size)
+        return 1;
+    if (sa->size > sb->size)
+        return -1;
+    return 0;
+}
+
+static void mtl_stream_buf_compact(struct mtl_stream_buf *stream, bool shrink)
+{
+    size_t dst = 0;
+    for (size_t i = 0; i < stream->num_slots; i++) {
+        if (!stream->slots[i].buf)
+            continue;
+        if (dst != i)
+            stream->slots[dst] = stream->slots[i];
+        dst++;
+    }
+    stream->num_slots = dst;
+    if (dst == 0)
+        stream->next = 0;
+    else if (stream->next >= dst)
+        stream->next %= (unsigned) dst;
+
+    if (shrink) {
+        size_t keep_cap = PL_MAX(dst, (size_t) MTL_STREAM_BASE_SLOTS);
+        if (keep_cap < stream->cap_slots) {
+            stream->slots = pl_realloc(NULL, stream->slots,
+                                       keep_cap * sizeof(*stream->slots));
+            stream->cap_slots = keep_cap;
+        }
+    }
+}
+
+// Release completed candidates largest-first until `total` is <= `budget` (if
+// enforcing bytes) and/or the live slot count is <= `max_live`. Current and
+// in-flight slots are never released. Returns whether anything was released.
+static bool mtl_stream_buf_trim_candidates(struct pl_gpu_metal *p,
+                                           struct mtl_stream_buf *stream,
+                                           bool enforce_budget, size_t budget,
+                                           bool enforce_count, size_t max_live)
+{
+    // Single pass: completion can change asynchronously, so collect and sum
+    // exactly the entries observed eligible during this pass.
+    size_t total = 0;
+    size_t live = 0;
+    size_t ncand = 0, cand_cap = 0;
+    struct mtl_stream_slot **cand = NULL;
+    for (size_t i = 0; i < stream->num_slots; i++) {
+        struct mtl_stream_slot *slot = &stream->slots[i];
+        if (!slot->buf)
+            continue;
+        live++;
+        if (!mtl_stream_slot_completed_noncurrent(p, slot))
+            continue;
+        total += slot->size;
+        if (ncand == cand_cap) {
+            cand_cap = cand_cap ? cand_cap * 2 : 8;
+            cand = pl_realloc(NULL, cand, cand_cap * sizeof(*cand));
+        }
+        cand[ncand++] = slot;
+    }
+    if (ncand == 0) {
+        pl_free(cand);
+        if (live == 0)
+            stream->next = 0;
+        return false;
+    }
+    bool need = (enforce_budget && total > budget) ||
+                (enforce_count && live > max_live);
+    if (!need) {
+        pl_free(cand);
+        return false;
+    }
+
+    qsort(cand, ncand, sizeof(*cand), mtl_stream_size_cmp_desc);
+    bool released = false;
+    for (size_t i = 0; i < ncand; i++) {
+        bool done = (!enforce_budget || total <= budget) &&
+                    (!enforce_count || live <= max_live);
+        if (done)
+            break;
+        size_t size = cand[i]->size;
+        total = total >= size ? total - size : 0;
+        live--;
+        mtl_stream_slot_release(stream, cand[i]);
+        released = true;
+    }
+    pl_free(cand);
+    return released;
+}
+
+static void mtl_stream_buf_trim(struct pl_gpu_metal *p,
+                                struct mtl_stream_buf *stream, bool idle)
+{
+    if (idle) {
+        if (stream->live_slots == 0 &&
+            stream->cap_slots <= MTL_STREAM_BASE_SLOTS)
+        {
+            return;
+        }
+        // Idle: drop completed oversized buffers, then reduce completed live
+        // slots to the base ring, keeping small baseline slots warm.
+        bool released = false;
+        for (size_t i = 0; i < stream->num_slots; i++) {
+            struct mtl_stream_slot *slot = &stream->slots[i];
+            if (!mtl_stream_slot_completed_noncurrent(p, slot))
+                continue;
+            if (slot->size > MTL_STREAM_KEEP_SMALL) {
+                mtl_stream_slot_release(stream, slot);
+                released = true;
+            }
+        }
+        if (stream->live_slots > MTL_STREAM_BASE_SLOTS) {
+            if (mtl_stream_buf_trim_candidates(p, stream, false, 0,
+                                               true, MTL_STREAM_BASE_SLOTS))
+                released = true;
+        }
+        size_t keep_cap = PL_MAX(stream->live_slots,
+                                 (size_t) MTL_STREAM_BASE_SLOTS);
+        if (released || stream->cap_slots > keep_cap)
+            mtl_stream_buf_compact(stream, true);
+        return;
+    }
+
+    // Active: cheap no-op if even total live bytes are within budget.
+    if (stream->live_bytes <= MTL_STREAM_POOL_BUDGET)
+        return;
+    if (mtl_stream_buf_trim_candidates(p, stream, true,
+                                       MTL_STREAM_POOL_BUDGET, false, 0))
+    {
+        mtl_stream_buf_compact(stream, false);
+    }
+}
+
+void mtl_upload_memory_trim(struct pl_gpu_metal *p, bool idle)
+{
+    mtl_stage_pool_trim(p, idle);
+    mtl_stream_buf_trim(p, &p->vbuf, idle);
+    mtl_stream_buf_trim(p, &p->ibuf, idle);
+}
+
+void mtl_upload_memory_stats(struct pl_gpu_metal *p,
+                             struct mtl_upload_memory_stats *out)
+{
+    *out = (struct mtl_upload_memory_stats) {0};
+    out->stage_bufs = p->stage_live_count;
+    out->stage_bytes = p->stage_live_bytes;
+    const struct mtl_stream_buf *streams[] = { &p->vbuf, &p->ibuf };
+    for (size_t s = 0; s < PL_ARRAY_SIZE(streams); s++) {
+        const struct mtl_stream_buf *stream = streams[s];
+        out->stream_slots += stream->live_slots;
+        out->stream_cap_slots += stream->cap_slots;
+        out->stream_bytes += stream->live_bytes;
+    }
 }
 
 void *mtl_stream_upload(pl_gpu gpu, struct mtl_stream_buf *stream,
@@ -409,7 +611,8 @@ void *mtl_stream_upload(pl_gpu gpu, struct mtl_stream_buf *stream,
         return slot->buf;
     }
 
-    size_t old_size = slot->buf ? slot->size : 0;
+    bool was_live = slot->buf != NULL;
+    size_t old_size = was_live ? slot->size : 0;
     size_t new_size;
     if (old_size) {
         new_size = PL_MAX(old_size, (size_t) (16 * 1024));
@@ -438,6 +641,11 @@ void *mtl_stream_upload(pl_gpu gpu, struct mtl_stream_buf *stream,
         [(__bridge id<MTLBuffer>) slot->buf release];
     slot->buf = (__bridge void *) buf;
     slot->size = new_size;
+    if (!was_live)
+        stream->live_slots++;
+    stream->live_bytes = stream->live_bytes >= old_size
+                       ? stream->live_bytes - old_size : 0;
+    stream->live_bytes += new_size;
 
     uint8_t *dst = (uint8_t *) buf.contents;
     if (!dst)
@@ -542,6 +750,9 @@ void mtl_gpu_finish(pl_gpu gpu)
     // results are available, so wait for our timer handler(s) to publish.
     mtl_wait_pending_timers(p);
     mtl_drain_callbacks(gpu);
+    // All pending work has completed: drop temporary upload buffers while
+    // keeping small fast-path slots warm.
+    mtl_upload_memory_trim(p, true);
 }
 
 static void mtl_wait_pending_timers(struct pl_gpu_metal *p)
@@ -559,9 +770,11 @@ void mtl_gpu_flush(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
     mtl_drain_callbacks(gpu);
-    if (!p->pending_cb || !p->pending_work)
-        return;
-    metal_advance_cmd_buffer(p, false);
+    if (p->pending_cb && p->pending_work)
+        metal_advance_cmd_buffer(p, false);
+    // Completed generations can release any over-budget temporary upload
+    // memory now; current/in-flight generations are left untouched.
+    mtl_upload_memory_trim(p, false);
 }
 
 // ---- GPU timers ----------------------------------------------------------
