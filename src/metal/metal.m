@@ -15,16 +15,13 @@
  * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Metal GPU backend — public API entry points (libplacebo/metal.h).
- *
- * Owns the MTLDevice + MTLCommandQueue lifetime exposed via pl_metal_t.
- * MRC (no -fobjc-arc): objects are explicitly retained/released.
+/* Metal GPU backend entry points. pl_metal owns the MTLDevice and
+ * MTLCommandQueue; MRC (no -fobjc-arc): explicit retain/release.
  */
 
 #import <Metal/Metal.h>
 
-// Internal header (common.h defines PL_DEPRECATED_IN empty) before public
-// <libplacebo/metal.h>.
+// gpu.h defines PL_DEPRECATED_IN empty before the public header.
 #include "gpu.h"
 
 #include <libplacebo/metal.h>

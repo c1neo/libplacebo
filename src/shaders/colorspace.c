@@ -1180,11 +1180,8 @@ static const struct pl_buffer_var peak_buf_vars[] = {
 #undef VAR
 };
 
-// Number of peak detection SSBOs kept in the ring. Having more than one
-// lets the current frame write into a clean buffer while older frames'
-// results are still in flight, so reading back results does not require
-// waiting for the GPU to finish. Sized to cover typical swapchain/frame
-// queue depths without ever having to stall.
+// Ring of peak detection SSBOs, allowing the current frame to write a clean
+// buffer while older results remain in flight without blocking on the GPU.
 enum { PEAK_RING_SLOTS = 4 };
 
 struct peak_slot {
@@ -1434,8 +1431,7 @@ static bool read_peak_data_blocking(pl_gpu gpu, struct peak_slot *slot,
 {
     *data = (struct peak_buf_data){0};
     if (slot->readback) {
-        // Always re-copy so a previous read that was discarded as empty does
-        // not leave a stale copy to be read again later.
+        // Re-copy so a discarded empty read cannot leave stale data.
         pl_buf_copy(gpu, slot->readback, 0, slot->buf, 0, sizeof(*data));
         slot->copying = false;
         return pl_buf_read(gpu, slot->readback, 0, data, sizeof(*data));
@@ -1443,9 +1439,8 @@ static bool read_peak_data_blocking(pl_gpu gpu, struct peak_slot *slot,
     return pl_buf_read(gpu, slot->buf, 0, data, sizeof(*data));
 }
 
-// Non-blocking readback: consume any completed pending results in
-// chronological order. Stops at the first slot still in flight so that the
-// smoothing filter sees frames in the right order.
+// Non-blocking readback of completed pending results in chronological order;
+// stops at the first slot still in flight to preserve smoothing order.
 static void poll_peak_bufs(pl_gpu gpu, struct sh_color_map_obj *obj,
                            const struct peak_slot *exclude)
 {
@@ -1455,13 +1450,11 @@ static void poll_peak_bufs(pl_gpu gpu, struct sh_color_map_obj *obj,
             return;
 
         if (slot->readback && !slot->copying) {
-            // The frame's compute pass has already been dispatched, so this
-            // copy is ordered after it on the GPU queue.
+            // The compute pass is dispatched, so this copy is ordered after it.
             pl_buf_copy(gpu, slot->readback, 0, slot->buf, 0,
                         sizeof(struct peak_buf_data));
             slot->copying = true;
-            // Check completion on a later call instead of forcing the
-            // current batch to be submitted right now.
+            // Defer polling rather than forcing this batch to submit now.
             return;
         }
 
@@ -1486,9 +1479,8 @@ static void poll_peak_bufs(pl_gpu gpu, struct sh_color_map_obj *obj,
     }
 }
 
-// Blocking readback: consume pending results synchronously in chronological
-// order. Used to preserve strict (!allow_delayed) current-frame semantics and
-// as a fallback when the ring is exhausted.
+// Blocking readback of pending results in chronological order. Used for strict
+// (!allow_delayed) current-frame semantics and when the ring is full.
 static void consume_peak_bufs_blocking(pl_gpu gpu,
                                        struct sh_color_map_obj *obj,
                                        bool preserve_active_empty)
@@ -1512,8 +1504,8 @@ static void consume_peak_bufs_blocking(pl_gpu gpu,
             continue;
         }
         if (preserve_active_empty && slot == obj->peak.active) {
-            // Keep the slot pending so a later frame can pick up the result
-            // if the shader ends up being dispatched after all.
+            // Keep pending so a later frame can consume it if this shader is
+            // dispatched after all.
             PL_WARN(gpu, "Peak detection usage error: attempted detecting peak "
                     "and using detected peak in the same shader program, "
                     "but `params->allow_delayed` is false! Ignoring, but "
@@ -1588,8 +1580,8 @@ static bool ensure_peak_slot(pl_shader sh, pl_gpu gpu,
         }
     }
 
-    // Reset the SSBO atomics to zero before the compute shader runs. The
-    // slot is idle here, so this does not wait on the GPU.
+    // Reset SSBO atomics to zero before the compute shader runs; the idle slot
+    // does not wait on the GPU.
     if (slot->readback) {
         pl_buf_copy(gpu, slot->buf, 0, obj->peak.zero_buf, 0,
                     sizeof(struct peak_buf_data));
@@ -1637,14 +1629,13 @@ bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
         // The previously active slot belongs to an older frame now.
         obj->peak.active = NULL;
         if (params->allow_delayed) {
-            // Reap any completed previous results without blocking; if the
-            // ring is full, fall back to a blocking read of the oldest slot.
+            // Reap completed older results without blocking; if the ring is
+            // full, block on the oldest slot.
             poll_peak_bufs(gpu, obj, NULL);
             if (!free_peak_slot(obj))
                 consume_peak_bufs_blocking(gpu, obj, false);
         } else {
-            // Strict current-frame semantics: finish pending previous
-            // measurements before binding a new SSBO.
+            // Strict current-frame semantics: finish older measurements first.
             consume_peak_bufs_blocking(gpu, obj, false);
         }
     } else {
@@ -1823,8 +1814,8 @@ bool pl_get_detected_hdr_metadata(const pl_shader_obj state,
         return false;
 
     if (obj->peak.params.allow_delayed) {
-        // Never touch the current frame's slot here; only older frames can be
-        // known to have been dispatched already.
+        // Never touch the current frame's slot; only older frames are known
+        // to have been dispatched.
         poll_peak_bufs(state->gpu, obj, obj->peak.active);
     } else {
         // Strict semantics: read the current frame's result synchronously.
@@ -1859,9 +1850,8 @@ void pl_reset_detected_peak(pl_shader_obj state)
     pl_gpu gpu = state->gpu;
     for (int i = 0; i < PEAK_RING_SLOTS; i++) {
         struct peak_slot *slot = &obj->peak.slots[i];
-        // Idle slot buffers are kept allocated to avoid per-reset churn;
-        // buffers with in-flight writes are retired so stale results are
-        // never consumed later.
+        // Keep idle slot buffers allocated; retire slots with in-flight writes
+        // so stale results are never consumed later.
         if (slot->pending) {
             pl_buf_destroy(gpu, &slot->buf);
             pl_buf_destroy(gpu, &slot->readback);

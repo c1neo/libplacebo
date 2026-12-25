@@ -15,9 +15,9 @@
  * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Metal GPU backend — format table.
- * Maps MTLPixelFormat/MTLVertexFormat → pl_fmt. Per-format private holds both
- * formats. Capabilities are queried from the device where possible.
+/* Metal GPU backend — format table, mapping Metal pixel/vertex formats to
+ * pl_fmt. Capabilities are queried from the device; private state stores both
+ * formats.
  */
 
 #import <Metal/Metal.h>
@@ -119,8 +119,7 @@ static const struct mtl_fmt_desc mtl_fmts[] = {
 #undef BITS
 #undef IDX
 
-// Formats Metal explicitly guarantees `read_write` access for, per the
-// device's readWriteTextureSupport tier.
+// Formats Metal explicitly allows read_write, by device texture tier.
 static bool mtl_fmt_is_readwrite(MTLPixelFormat fmt, MTLReadWriteTextureTier tier)
 {
     switch (fmt) {
@@ -149,7 +148,7 @@ static bool mtl_fmt_is_readwrite(MTLPixelFormat fmt, MTLReadWriteTextureTier tie
     }
 }
 
-// Some pixel formats have limited texture-buffer support on Metal.
+// Reject texture-buffer formats/usages Metal does not support.
 static bool mtl_fmt_texel_buffer_supported(MTLPixelFormat fmt,
                                            MTLTextureUsage usage)
 {
@@ -163,8 +162,8 @@ static bool mtl_fmt_texel_buffer_supported(MTLPixelFormat fmt,
     return true;
 }
 
-// Probe whether the device can back a texture-buffer view of this format with
-// the given usage, so format caps only advertise validated combinations.
+// Probe texture-buffer support for this format/usage so caps only advertise
+// combinations the device validates.
 static bool mtl_probe_texel_buffer(id<MTLDevice> dev, MTLPixelFormat pixel_format,
                                    size_t texel_size, MTLTextureUsage usage)
 {
@@ -305,9 +304,9 @@ void mtl_setup_formats(struct pl_gpu_t *gpu)
         pl_assert(fmt->glsl_type);
         fmt->glsl_format = pl_fmt_glsl_format(fmt, fmt->num_components);
         if (!fmt->glsl_format && !vertex_only) {
-            // Metal samples/writes logical channel order independent of the
-            // memory swizzle, so swizzled formats can use the GLSL format
-            // qualifier of their ordered equivalent.
+            // Metal accesses logical channel order regardless of memory
+            // swizzle, so swizzled formats use the GLSL format of their
+            // ordered equivalent.
             struct pl_fmt_t ordered = *fmt;
             for (int c = 0; c < fmt->num_components; c++) {
                 ordered.component_depth[fmt->sample_order[c]] = fmt->component_depth[c];

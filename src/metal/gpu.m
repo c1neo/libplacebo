@@ -15,11 +15,9 @@
  * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Metal GPU backend for libplacebo — gpu object, synchronization and vtable.
- * Command encoding is batched into a single pending MTLCommandBuffer. Each
- * commit signals an MTLSharedEvent with a generation counter; resources are
- * stamped with the current generation and waits synchronize on that event.
- * MRC (no -fobjc-arc): objects are explicitly retained/released.
+/* Metal GPU backend: gpu object, synchronization and vtable.
+ * Encoding batches into one pending MTLCommandBuffer, synchronized via
+ * generation-stamped resources and an MTLSharedEvent. Manual MRC (no ARC).
  */
 
 #import <Metal/Metal.h>
@@ -45,8 +43,6 @@ static void mtl_drain_callbacks_impl(pl_gpu gpu, bool force);
 static bool mtl_process_cb_errors(struct pl_gpu_metal *p);
 
 static void mtl_record_failed_gen(struct pl_gpu_metal *p, uint64_t gen);
-
-// ---- refcounted shared failure flag --------------------------------------
 
 static struct mtl_failed_flag *mtl_failed_create(void)
 {
@@ -97,20 +93,17 @@ void mtl_check_failed(struct pl_gpu_metal *p)
     }
 }
 
-// ---- per-command-buffer completion state ---------------------------------
-//
-// Completion handlers run on Metal's threads and may outlive the gpu, so each
-// committed command buffer owns a refcounted state object. The render thread
-// polls these states and distinguishes recoverable command-buffer errors from
-// unrecoverable device errors.
+// Completion handlers run on Metal threads and may outlive the gpu, so each
+// committed command buffer owns a refcounted state. The render thread polls
+// these states and classifies errors as recoverable or fatal.
 
 struct mtl_cb_state {
     _Atomic int refs;
     uint64_t gen;
     _Atomic int completed; // handler finished successfully
     _Atomic int completed_deferred; // test seam: success not yet published
-    _Atomic int error;     // handler observed (or fault injection simulated) error
-    _Atomic int error_deferred; // test seam: error recorded but not yet published
+    _Atomic int error;     // handler observed (or injected) error
+    _Atomic int error_deferred; // test seam: error not yet published
     _Atomic int fatal;     // error is unrecoverable for this device/queue
     char error_desc[256];
 };
@@ -254,10 +247,9 @@ static void mtl_record_failed_gen(struct pl_gpu_metal *p, uint64_t gen)
         p->last_committed_failed = true;
 }
 
-// An uncommitted pending generation was discarded. Resources touched by it
-// may still be referenced by an older committed in-flight generation; restore
-// that committed stamp instead of marking them terminally failed. Only when no
-// older committed touch exists does the resource become terminal.
+// An uncommitted pending generation was discarded. Restore an older committed
+// stamp if one exists; only a resource with no older committed touch becomes
+// terminally failed.
 static void mtl_discard_pending_gen(struct pl_gpu_metal *p, uint64_t gen)
 {
     if (!gen || gen == MTL_FAILED_GEN)
@@ -344,13 +336,9 @@ static void mtl_cb_state_attach(id<MTLCommandBuffer> cb,
     }];
 }
 
-// ---- deferred asynchronous callbacks -------------------------------------
-//
-// Callbacks must only run on the render thread and never concurrently. The
-// Metal completion handler marks its tasks ready and releases its references;
-// the render thread drains ready tasks from GPU entry points. Tasks remain
-// alive across gpu destruction until both the command buffer handler and the
-// drain have released them.
+// Deferred callbacks run only on the render thread. Completion handlers mark
+// tasks ready; the render thread drains them. Tasks stay alive across gpu
+// destruction until both handler and drain release them.
 
 struct mtl_callback_task {
     _Atomic int refs;
@@ -415,9 +403,8 @@ void mtl_callback_add(pl_gpu gpu, void (*callback)(void *), void *priv)
 
 static void mtl_callbacks_discard_pending(struct pl_gpu_metal *p)
 {
-    // Tasks queued for an uncommitted command buffer have no completion
-    // handler. Mark them ready so the normal drain releases their references
-    // and invokes the callbacks as cleanup (the host data is no longer used).
+    // Tasks for an uncommitted command buffer have no completion handler.
+    // Mark them ready so drain invokes them as cleanup and releases refs.
     for (size_t i = 0; i < p->num_cb_callbacks; i++)
         atomic_store_explicit(&p->cb_callbacks[i]->ready, 1,
                               memory_order_release);
@@ -453,10 +440,9 @@ static void mtl_callback_commit_pending(struct pl_gpu_metal *p,
 
 static void mtl_callbacks_fail_gen(struct pl_gpu_metal *p, uint64_t gen)
 {
-    // A failed submission is complete (with error) once observed; mark its
-    // callbacks ready so drain can release their host resources promptly
-    // instead of waiting for an event that will never signal. The completion
-    // handler's batch ref keeps the task alive until it runs.
+    // A failed submission never signals its event; mark its callbacks ready so
+    // drain can release host resources promptly. The handler's batch ref still
+    // keeps tasks alive until it runs.
     for (struct mtl_callback_task *t = p->callbacks_head; t; t = t->next) {
         if (t->gen == gen)
             atomic_store_explicit(&t->ready, 1, memory_order_release);
@@ -468,9 +454,8 @@ static bool mtl_callback_task_ready(struct pl_gpu_metal *p,
 {
     if (atomic_load_explicit(&t->ready, memory_order_acquire))
         return true;
-    // Never infer readiness for a failed/discarded generation from the shared
-    // event, or for a generation whose completion handler has not reported
-    // success/error yet: a later successful generation may advance the event.
+    // Never infer readiness for failed/discarded or still-tracked generations
+    // from the shared event: a later successful generation may advance it.
     if (metal_gen_failed(p, t->gen))
         return false;
     if (metal_gen_tracked(p, t->gen))
@@ -508,8 +493,6 @@ void mtl_drain_callbacks(pl_gpu gpu)
     mtl_process_cb_errors(p);
     mtl_drain_callbacks_impl(gpu, false);
 }
-
-// ---- command buffer / generation synchronization -------------------------
 
 static void mtl_report_cb_error(struct pl_gpu_metal *p, uint64_t gen,
                                 bool fatal, const char *desc)
@@ -560,9 +543,8 @@ bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
         bool inject_deferred_success = p->test_hold_cb_success;
         p->test_hold_cb_success = false;
 
-        // Attach completion state before committing. On injected errors we
-        // intentionally skip signaling the event, matching a real command
-        // buffer failure where the encoded signal never executes.
+        // Attach completion state before commit. Injected errors skip signaling
+        // the event, matching a real failure where the signal never runs.
         struct mtl_cb_state *st = mtl_cb_state_create(gen);
         mtl_cb_state_add(p, st);
         if (event && !inject_error)
@@ -570,9 +552,8 @@ bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
         mtl_cb_state_attach(cb, st, inject_error, inject_fatal,
                             inject_deferred, inject_deferred_success);
 
-        // Timers registered against this batch are sampled once the command
-        // buffer finishes. The handler owns references to the timer objects,
-        // so destroying a timer before completion cannot cause a UAF.
+        // Timers in this batch are sampled by the completion handler, which
+        // retains the timer objects so they may be destroyed while in flight.
         mtl_timer_commit_pending(p, cb, inject_error);
         mtl_callback_commit_pending(p, cb);
 
@@ -598,8 +579,8 @@ bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
                        : "unknown error");
                 mtl_report_cb_error(p, gen, fatal, desc);
             }
-            // The synchronous wait already observed completion; drop our
-            // reference so asynchronous reconciliation won't report it again.
+            // The synchronous wait observed completion; drop the state so later
+            // reconciliation does not report it again.
             mtl_cb_state_remove(p, st);
         }
 
@@ -615,10 +596,9 @@ bool metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait)
             next = [queue commandBuffer];
         p->test_fail_next_cb = false;
         if (!next) {
-            // Generation `gen` was committed, but no successor command buffer
-            // could be allocated. Record it as detached so finish/destroy
-            // still wait for the committed work, and advance current_gen so
-            // last_committed_gen and current_gen remain distinguishable.
+            // `gen` was committed but no successor command buffer could be
+            // allocated. Record it as detached so finish/destroy still wait,
+            // and advance current_gen to keep it distinct.
             mtl_mark_failed(p);
             [cb release];
             p->pending_cb = NULL;
@@ -693,10 +673,9 @@ enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
             return mtl_wait_done(p);
     }
 
-    // Command buffers that fail never reach their signal, and a later
-    // successful generation may advance the event past an earlier failed one.
-    // Never trust the event alone while a completion state is still pending;
-    // poll completion errors/success and wait in slices.
+    // Failed command buffers never signal, and a later success may advance the
+    // event past an earlier failure. Never trust the event while completion
+    // state is pending; poll errors/success and wait in slices.
     uint64_t start = timeout == UINT64_MAX ? 0 : mtl_wait_now_ns();
     bool counted = false;
     for (;;) {
@@ -743,12 +722,9 @@ bool metal_wait_gen(struct pl_gpu_metal *p, uint64_t gen, uint64_t timeout)
     return r == MTL_WAIT_DONE;
 }
 
-// ---- streaming buffers (inline vertex/index data) ------------------------
-//
-// Slots are recycled across generations and grow to fit the current upload.
-// mtl_stream_buf_trim() caps retained memory: active flushes enforce the
-// completed-slot budget, while the idle (finish) path drops oversized buffers
-// and excess ring slots/capacity, retaining only small baseline slots.
+// Streaming VBO/IBO slots are recycled across generations and grow to fit the
+// current upload. Active trims enforce the completed-slot budget; idle trims
+// drop oversized buffers and excess slack, retaining baseline slots.
 
 static void mtl_stream_buf_destroy(struct mtl_stream_buf *stream)
 {
@@ -1087,16 +1063,13 @@ void *mtl_stream_upload(pl_gpu gpu, struct mtl_stream_buf *stream,
     return slot->buf;
 }
 
-// ---- gpu lifecycle / flush ------------------------------------------------
-
 void mtl_gpu_destroy(pl_gpu gpu)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
 
-    // Complete any pending work and wait for the last committed generation
-    // so deferred callbacks can safely release GPU-backed resources. Callbacks
-    // are drained while the gpu object is still fully valid: they may destroy
-    // pl_buf/pl_tex wrappers that re-enter this gpu.
+    // Complete pending work and wait for the last committed generation so
+    // deferred callbacks can release GPU-backed resources. Drain callbacks
+    // while the gpu is still valid; they may destroy wrappers that re-enter it.
     mtl_process_cb_errors(p);
     if (p->queue) {
         if (p->pending_cb && p->pending_work)
@@ -1109,13 +1082,12 @@ void mtl_gpu_destroy(pl_gpu gpu)
     mtl_wait_pending_timers(p);
     mtl_drain_callbacks_impl(gpu, true);
 
-    // Invalidate live wrapper caches and release unpinned cached wrappers.
-    // Acquired wrappers stay alive until release(), which then frees them
-    // without touching the gpu.
+    // Invalidate wrapper caches and release unpinned entries. Acquired wrappers
+    // survive until release(), which frees them without touching the gpu.
     mtl_tex_caches_gpu_destroy(p);
 
-    // Detach any remaining live resource wrappers so wrappers that outlive
-    // the gpu (e.g. pinned external-texture cache entries) can free safely.
+    // Detach remaining live wrappers so wrappers that outlive the gpu (e.g.
+    // pinned external-texture cache entries) can free safely.
     for (struct pl_tex_metal *tp = p->texs_head; tp; tp = tp->next)
         tp->owner = NULL;
     p->texs_head = NULL;
@@ -1135,9 +1107,8 @@ void mtl_gpu_destroy(pl_gpu gpu)
     mtl_stream_buf_destroy(&p->vbuf);
     mtl_stream_buf_destroy(&p->ibuf);
 
-    // Drop any timers that were never committed and free staging buffers.
-    // Buffers still referenced by already-committed command buffers are
-    // retained by Metal until those command buffers complete.
+    // Drop uncommitted timers and free staging buffers. Buffers referenced by
+    // committed command buffers are retained until those complete.
     mtl_timers_discard_pending(p);
     pl_free(p->pending_timers);
     p->pending_timers = NULL;
@@ -1202,9 +1173,8 @@ void mtl_gpu_finish(pl_gpu gpu)
         mtl_wait_all_committed(p);
     else
         mtl_wait_detached_commit(p);
-    // Metal completion handlers may run asynchronously shortly after the
-    // command buffer finishes. pl_gpu_finish() guarantees pending timer
-    // results are available, so wait for our timer handler(s) to publish.
+    // Completion handlers may run asynchronously after the command buffer
+    // finishes; wait for timer handlers to publish before returning.
     mtl_wait_pending_timers(p);
     mtl_drain_callbacks(gpu);
     // All pending work has completed: drop temporary upload buffers while
@@ -1250,33 +1220,14 @@ bool mtl_gpu_recover(pl_gpu gpu)
     return !metal_is_failed(p);
 }
 
-// ---- GPU timers ----------------------------------------------------------
-//
-// Each timed pass/upload can be bracketed by Metal hardware timestamp counter
-// samples to report its own GPU duration. Two sampling paths are supported:
-//
-//  - Stage-boundary sampling (Apple Silicon and newer devices): attach the
-//    sample buffer to the render/compute/blit pass descriptor and let Metal
-//    take start/end timestamps at encoder stage boundaries.
-//  - Encoder-boundary sampling (devices advertising draw/dispatch/blit
-//    boundary support): call sampleCountersInBuffer:atSampleIndex:...
-//    around the encoded operation.
-//
-// If timestamp counters/sample buffers are unavailable or an operation cannot
-// be sampled, the timer falls back to the original whole-command-buffer
-// GPUStartTime/GPUEndTime timing. Samples are allocated per pending command
-// buffer generation in shared-storage counter sample buffers, resolved in the
-// command buffer completion handler, and published into each timer's ring.
-// Completed buffers are recycled through a small bounded pool so steady-state
-// timed frames avoid per-command-buffer allocation; unbounded/overlapping
-// generations retain additional buffers until completion. No sample state
-// crosses between command buffers. A timer may be registered at most once per
-// pending command buffer (the first timed operation wins); completion handlers
-// retain timer references so timers may be destroyed while their command
-// buffer is still in flight. Cost when no timers are attached is only a cheap
-// token begin/check plus (for stage mode) pass-descriptor attachment; no
-// sample buffers are allocated, and stage-boundary mode adds no in-encoder
-// sample commands or barriers.
+// Per-pass timing uses Metal timestamp counter sample buffers attached at
+// render/compute/blit pass stage boundaries where supported, or sampled around
+// encoder operations; otherwise timers fall back to whole-command-buffer
+// GPUStartTime/GPUEndTime. Sample buffers are allocated per pending command-
+// buffer generation, resolved in its completion handler and published into
+// each timer's ring; completed buffers are recycled through a bounded pool.
+// Timers register at most once per pending command buffer (first op wins), and
+// completion handlers retain timers so they may be destroyed while in flight.
 
 #define MTL_TIMER_RING 8
 #define MTL_TIMER_SEGMENT_SAMPLES 256
@@ -1497,11 +1448,10 @@ static void mtl_timer_commit_pending(struct pl_gpu_metal *p,
                         t1.timestamp != MTLCounterErrorValue &&
                         t1.timestamp >= t0.timestamp)
                     {
-                        // MTLCommonCounterSetTimestamp samples resolve in
-                        // nanoseconds on macOS, matching GPUEndTime/GPUStartTime
-                        // and sampleTimestamps:gpuTimestamp:. No tick-frequency
-                        // conversion is applied (MTL4 queryTimestampFrequency
-                        // describes MTL4CounterHeap timestamps, not these).
+                        // MTLCommonCounterSetTimestamp resolves in nanoseconds
+                        // on macOS (matching GPUStartTime/GPUEndTime); no
+                        // tick-frequency conversion applies (MTL4's
+                        // queryTimestampFrequency is for MTL4CounterHeap only).
                         uint64_t delta = t1.timestamp - t0.timestamp;
                         sample = delta ? delta : 1;
                     }
@@ -1710,9 +1660,8 @@ void mtl_timer_op_cancel(pl_gpu gpu, struct mtl_timer_op *op)
         p->pending_timers[op->entry_index].timer == op->timer)
     {
         struct mtl_timer_entry *e = &p->pending_timers[op->entry_index];
-        // Never reuse reserved sample indices here: an encoder/descriptor may
-        // already reference them even though this operation failed. Leaving
-        // the pair consumed (wasted) is safe and avoids index corruption.
+        // Never reuse reserved sample indices: an encoder or descriptor may
+        // already reference them even if the operation failed.
         e->timer->registered_gen = 0;
         mtl_timer_release(e->timer);
         p->num_pending_timers--;
@@ -1813,11 +1762,10 @@ void mtl_timer_op_sample_blit(const struct mtl_timer_op *op,
                     withBarrier:(end ? YES : NO)];
 }
 
-// Discard the uncommitted pending command buffer and create a fresh one.
-// Called after a recoverable command-buffer error: work encoded after the
-// failed submission may depend on its results, so it must not be committed as
-// if the failed batch had succeeded. Its generation is invalidated so waits
-// and callbacks cannot mistake a later generation's signal for completion.
+// Discard the uncommitted command buffer and create a fresh one. Work encoded
+// after a recoverable error may depend on the failed submission, so it cannot
+// be committed; invalidate its generation so waits never mistake a later
+// generation's signal for completion.
 static void mtl_recover_pending_cb(struct pl_gpu_metal *p)
 {
     uint64_t dropped_gen = p->current_gen;
@@ -1848,9 +1796,8 @@ static void mtl_recover_pending_cb(struct pl_gpu_metal *p)
             (unsigned long long) dropped_gen);
 }
 
-// Inspect command-buffer completion states recorded by Metal's handlers.
-// Removes completed/errored entries, records failed generations, and performs
-// command-buffer-level recovery for recoverable errors.
+// Inspect completion states recorded by Metal handlers; prune completed/errored
+// entries, record failed generations and recover from recoverable errors.
 static bool mtl_process_cb_errors(struct pl_gpu_metal *p)
 {
     bool had_error = false;
@@ -1871,9 +1818,8 @@ static bool mtl_process_cb_errors(struct pl_gpu_metal *p)
                 need_recover = true;
             continue;
         }
-        // Only prune successes based on the completion handler itself (not
-        // the event value), so a late error report is never mistaken for a
-        // successful completion due to a later generation's signal.
+        // Only prune successes from the handler's own flag, never the event,
+        // so a later generation's signal cannot mask a pending error.
         bool done = atomic_load_explicit(&st->completed,
                                          memory_order_acquire);
         if (done) {
@@ -1888,10 +1834,9 @@ static bool mtl_process_cb_errors(struct pl_gpu_metal *p)
     return had_error;
 }
 
-// Wait until every committed command buffer's completion handler has
-// published success/error and the latest committed event has signaled. A
-// later successful generation advancing the event must not mask an earlier
-// failed generation whose handler has not run yet.
+// Wait for every committed completion handler to publish and the latest
+// committed event to signal. A later success advancing the event must not
+// mask an earlier failed generation whose handler has not run yet.
 void mtl_wait_all_committed(struct pl_gpu_metal *p)
 {
     while (!metal_is_failed(p)) {
@@ -1916,10 +1861,9 @@ void mtl_wait_all_committed(struct pl_gpu_metal *p)
     mtl_process_cb_errors(p);
 }
 
-// Wait for a committed generation whose successor command buffer could not
-// be allocated. The GPU is terminally failed, so metal_wait_gen_ex() would
-// refuse to wait, but the committed command buffer still needs to complete
-// before finish/destroy drain callbacks and timers or tear down resources.
+// Wait for a committed generation with no successor command buffer. The gpu
+// is terminally failed so metal_wait_gen_ex() refuses, but the command buffer
+// must complete before finish/destroy drain callbacks and timers.
 static void mtl_wait_detached_commit(struct pl_gpu_metal *p)
 {
     uint64_t gen = p->detached_commit_gen;
@@ -2055,7 +1999,6 @@ bool mtl_test_cb_error_is_fatal(void *ns_error)
 {
     return mtl_cb_error_is_fatal((__bridge NSError *) ns_error);
 }
-// ---- vtable + creation ----------------------------------------------------
 
 static const struct pl_gpu_fns pl_fns_metal = {
     .destroy        = mtl_gpu_destroy,
@@ -2144,8 +2087,8 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
         }
         p->sync_event = (__bridge void *) event;
 
-        // Resolve timestamp counter sampling capabilities once. Unsupported
-        // devices simply leave all flags false and use whole-frame timers.
+        // Resolve timestamp sampling capabilities once; unsupported devices
+        // leave all flags false.
         if (@available(macOS 10.15, *)) {
             id<MTLCounterSet> ts = nil;
             for (id<MTLCounterSet> cs in dev.counterSets) {
@@ -2200,14 +2143,10 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
         gpu->glsl.version = 450;
         gpu->glsl.vulkan = true;
         gpu->glsl.compute = true;
-        // Per-dimension compile limits follow the Metal device, while the
-        // total-workgroup cap stays at 512 because the shader generator bakes
-        // local_size (and its derived loop strides/dispatch grid) before any
-        // pipeline exists. Register-heavy kernels can have a lower per-pipeline
-        // limit (e.g. ewa_lanczos4sharpest reports 832 on Apple M1), so the
-        // generator must not request more than that conservative cap. Explicit
-        // pl_pass shaders may use larger groups up to their pipeline's own
-        // cached maxTotalThreadsPerThreadgroup, which is validated below.
+        // Per-dimension limits follow the device, but the total workgroup cap
+        // stays at 512: the shader generator bakes local_size before a pipeline
+        // exists and kernels may have lower per-pipeline limits. Explicit
+        // pl_pass shaders may exceed it up to their cached pipeline limit.
         MTLSize dev_max_tg = dev.maxThreadsPerThreadgroup;
         uint32_t max_threads_x = dev_max_tg.width
             ? (uint32_t) PL_MIN(dev_max_tg.width, (NSUInteger) UINT32_MAX)
@@ -2243,9 +2182,8 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
             .max_tex_1d_dim = 16384,
             .max_tex_2d_dim = 16384,
             .max_tex_3d_dim = 2048,
-            // max_buffer_texels is format-independent, so bound it by the
-            // largest texel size to avoid overstating limits for multi-byte
-            // formats beyond maxBufferLength.
+            // max_buffer_texels is format-independent; bound by the largest
+            // texel size so multi-byte formats cannot exceed maxBufferLength.
             .max_buffer_texels = max_texel ? max_buf / max_texel : 0,
             .blittable_1d_3d = true,
             .buf_transfer = true,

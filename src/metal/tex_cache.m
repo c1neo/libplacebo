@@ -15,12 +15,9 @@
  * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Metal GPU backend — LRU cache of imported pl_tex wrappers for external
- * MTLTextures (e.g. CoreVideo frame plane textures). Entries are individually
- * reference-counted so clients can keep using an acquired wrapper after it is
- * evicted, cleared, or the cache itself is destroyed.
- * MRC (no -fobjc-arc): pl_tex import owns its +1 retain on the MTLTexture, and
- * CVMetalTextureRefs are retained only while the entry has acquired clients.
+/* Metal external-texture cache: LRU cache of imported pl_tex wrappers.
+ * Entries are refcounted so acquired wrappers outlive eviction, clear, and
+ * cache destruction; MRC: imported pl_tex owns the MTLTexture retain (+1).
  */
 
 #import <Metal/Metal.h>
@@ -29,8 +26,7 @@
 #include <assert.h>
 #include <limits.h>
 
-// Internal header (common.h defines PL_DEPRECATED_IN empty) before public
-// <libplacebo/metal.h>.
+// gpu.h defines PL_DEPRECATED_IN empty before the public header.
 #include "gpu.h"
 #include <libplacebo/metal.h>
 
@@ -44,7 +40,7 @@ struct mtl_cv_pin {
 
 struct mtl_tex_cache_entry {
     uint32_t magic;
-    void *mtl_texture; // non-owning key; the imported pl_tex retains the texture
+    void *mtl_texture; // non-owning key; imported pl_tex retains it
     pl_fmt format;
     int w, h;
     pl_tex tex;
@@ -55,7 +51,7 @@ struct mtl_tex_cache_entry {
     bool linked;       // currently in owner->entries (active LRU array)
     uint64_t last_use;
     struct mtl_tex_cache_entry *gpu_prev, *gpu_next;   // gpu-owned entry list
-    struct mtl_tex_cache_entry *owner_prev, *owner_next; // cache-owned all-entries list
+    struct mtl_tex_cache_entry *owner_prev, *owner_next; // owner entry list
 };
 
 struct pl_metal_tex_cache_t {
@@ -78,9 +74,7 @@ static void cv_pins_release(struct mtl_tex_cache_entry *e)
     }
 }
 
-// Retain a distinct CVMetalTextureRef for the current client lifetime. Multiple
-// acquired clients with the same ref share one retain; distinct refs are all
-// kept until the last acquired client releases.
+// Pin each distinct CVMetalTextureRef once until all clients release it.
 static bool cv_pin_add(struct mtl_tex_cache_entry *e, void *cv_texture)
 {
     if (!cv_texture)
@@ -158,15 +152,14 @@ static void entry_free(struct mtl_tex_cache_entry *e)
     pl_free(e);
 }
 
-// Destroy the entry only when neither the cache (linked) nor any client owns it.
+// Free the entry only when neither cache (linked) nor clients own it.
 static void entry_maybe_free(struct mtl_tex_cache_entry *e)
 {
     if (!e->linked && e->client_refs == 0)
         entry_free(e);
 }
 
-// Remove an entry from the active cache array, keeping cache ownership (owner
-// list) until the entry is actually freed or the cache is destroyed.
+// Detach from active LRU; owner list keeps the entry until freed/destroyed.
 static struct mtl_tex_cache_entry *cache_detach_at(pl_metal_tex_cache cache,
                                                    int idx)
 {
@@ -222,8 +215,7 @@ static bool format_belongs_to_gpu(pl_gpu gpu, pl_fmt format)
     return false;
 }
 
-// Prefer evicting an entry with no acquired references. Fall back to the LRU
-// entry when every entry is pinned (detaching a pinned entry is safe).
+// Prefer an unpinned LRU entry; else evict LRU (detaching pinned is safe).
 static int cache_select_victim(pl_metal_tex_cache cache)
 {
     int best_unpinned = -1, best_any = -1;
@@ -466,8 +458,7 @@ void pl_metal_tex_cache_release(pl_metal_tex_cache cache, pl_tex tex)
     if (!tex)
         return;
 
-    // Read only the public pl_tex layout first so foreign backends can never
-    // reach the Metal-private struct through PL_PRIV().
+    // Check public handle first; foreign backends must not access PL_PRIV().
     if (tex->params.import_handle != PL_HANDLE_MTL_TEX)
         return;
 
@@ -500,9 +491,8 @@ void pl_metal_tex_cache_release(pl_metal_tex_cache cache, pl_tex tex)
     entry_maybe_free(e);
 }
 
-// Called from mtl_gpu_destroy(): invalidate caches and release unpinned
-// wrappers. Pinned wrappers stay alive until release, then free without
-// touching the gpu.
+// Called from mtl_gpu_destroy(): detach caches and free unpinned wrappers.
+// Pinned entries stay alive until released, then free without gpu access.
 void mtl_tex_caches_gpu_destroy(struct pl_gpu_metal *p)
 {
     pl_metal_tex_cache cache = p->tex_caches;

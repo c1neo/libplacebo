@@ -15,9 +15,7 @@
  * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Metal GPU backend for libplacebo — internal header.
- * Shared types + internal entry points for the Metal pl_gpu backend.
- */
+/* Metal GPU backend internals: shared types and entry points. */
 #pragma once
 
 #import <Metal/Metal.h>
@@ -29,8 +27,6 @@
 #include "../glsl/spirv.h"
 #include <libplacebo/swapchain.h>
 
-// Backend-private object. First member MUST be the pl_gpu_fns vtable so that
-// PL_PRIV(gpu) can be cast to it (same convention as struct pl_gl).
 struct mtl_failed_flag {
     _Atomic(int) refs;
     _Atomic(int) failed;
@@ -53,21 +49,10 @@ struct mtl_stream_buf {
     unsigned next;  // round-robin slot selection hint
 };
 
-// ---- temporary upload memory policy -------------------------------------
-//
 // Staging buffers and streaming VBO/IBO slots are retained across generations
-// to avoid per-frame allocation churn, but only up to bounded counts/bytes:
-//  - Staging buffers: idle finish releases completed buffers larger than
-//    MTL_STAGE_KEEP_SMALL, and both idle and active trims drop completed
-//    non-current buffers until live count <= MTL_STAGE_POOL_MAX and live bytes
-//    <= MTL_STAGE_RETAINED_BUDGET (min(POOL_BUDGET, MAX*KEEP_SMALL)).
-//    Current-generation and in-flight buffers are never released.
-//  - Streaming VBO/IBO rings: idle finish releases completed buffers larger
-//    than MTL_STREAM_KEEP_SMALL and reduces live slots to
-//    MTL_STREAM_BASE_SLOTS; active trims reduce completed slot bytes to
-//    MTL_STREAM_POOL_BUDGET while preserving current/in-flight slots.
-//  - Trim compacts slot/buffer arrays; the idle paths also shrink array
-//    capacity back toward the retained live count.
+// but bounded by the limits below. Idle trims release completed buffers larger
+// than *_KEEP_SMALL and shrink toward baseline; active trims enforce budgets.
+// Current-generation and in-flight memory is never released.
 #define MTL_STAGE_POOL_MAX            6
 #define MTL_STAGE_KEEP_SMALL   (256u << 10)
 #define MTL_STAGE_POOL_BUDGET  (64u << 20)
@@ -90,9 +75,8 @@ struct mtl_upload_memory_stats {
     size_t stream_bytes;     // sum of live VBO+IBO slot buffer sizes
 };
 
-// Pooled shared-storage staging buffer used to feed texture upload blits.
-// Each entry records the generation whose pending_cb reads its contents so
-// the CPU can reuse it only once that generation has completed.
+// Pooled shared-storage staging buffer for texture upload blits. `last_gen`
+// records the pending_cb generation reading it; reusable once completed.
 struct mtl_stage_buf {
     void *buf;          // id<MTLBuffer> (+1 owned by the pool)
     size_t capacity;
@@ -114,15 +98,16 @@ struct mtl_shader_cache;
 // Bounded pool of completed counter sample buffers (see gpu.m).
 #define MTL_TIMER_POOL_MAX 4
 
-// Sentinel stored in a resource's last_gen when its submission failed or was
-// discarded. Resources are marked at failure time so failed-generation state
-// does not need to be retained forever.
+// Sentinel stored in a resource's last_gen/committed_gen for failed or
+// discarded submissions; resources are marked at failure time.
 #define MTL_FAILED_GEN UINT64_MAX
 
-// Bounded recent failed-generation history (ring). Resources keep long-term
-// safety via the sentinel above; this ring covers recent/internal waits.
+// Ring of recent failed generations for internal waits; live resources rely
+// on the sentinel above for permanent failure state.
 #define MTL_FAILED_GEN_RING 16
 
+// Backend-private object; first member must be the pl_gpu_fns vtable so
+// PL_PRIV(gpu) can be cast to it.
 struct pl_gpu_metal {
     struct pl_gpu_fns impl;
     pl_log log;
@@ -133,10 +118,9 @@ struct pl_gpu_metal {
     // Lazily-built MTLSamplerState cache, [sample_mode][address_mode].
     void *samplers[PL_TEX_SAMPLE_MODE_COUNT][PL_TEX_ADDRESS_MODE_COUNT];
 
-    // Batching + synchronization. All command encoding goes into pending_cb;
-    // when it is committed it signals sync_event with current_gen. Every
-    // resource touched is stamped with current_gen so CPU access/destruction
-    // can wait for the exact submission that last used it.
+    // All encoding goes into pending_cb, which signals sync_event with
+    // current_gen when committed. Resources are stamped with current_gen so CPU
+    // access/destruction waits for the exact submission that last used them.
     void *pending_cb;       // id<MTLCommandBuffer> (+1 retained)
     bool pending_work;      // pending_cb has encoded GPU work since commit
     void *sync_event;       // id<MTLSharedEvent>   (+1 retained)
@@ -145,17 +129,15 @@ struct pl_gpu_metal {
     uint64_t detached_commit_gen; // committed gen with no successor CB
     struct mtl_failed_flag *cb_failed; // shared, refcounted failure flag
 
-    // Per-command-buffer completion state, used to distinguish recoverable
-    // command-buffer errors from fatal device failures without touching the
-    // gpu from Metal's completion-handler threads.
+    // Per-command-buffer completion state filled by Metal handler threads to
+    // classify recoverable command-buffer errors vs fatal device failures.
     struct mtl_cb_state **cb_states;
     size_t num_cb_states;
     size_t cap_cb_states;
 
-    // Bounded ring of recent failed/discarded generations, plus whether the
-    // latest committed generation failed. Live resources are stamped with
-    // MTL_FAILED_GEN at failure time, so evicting old ring entries never makes
-    // a live failed resource look successful.
+    // Ring of recent failed/discarded generations; `last_committed_failed`
+    // covers the latest commit. Live resources are stamped with MTL_FAILED_GEN
+    // so ring eviction cannot make a failed resource look valid.
     uint64_t failed_gens[MTL_FAILED_GEN_RING];
     unsigned failed_gen_head;
     unsigned num_failed_gens;
@@ -180,12 +162,8 @@ struct pl_gpu_metal {
     // Streaming VBO/IBO buffers for inline vertex/index data.
     struct mtl_stream_buf vbuf, ibuf;
 
-    // Optional per-pass GPU timing via Metal hardware timestamp counters.
-    // Counter set/capabilities are resolved once at creation; sample buffers
-    // are allocated per pending command-buffer generation when needed and
-    // completed buffers are recycled through a small bounded pool. When
-    // unsupported (or sampling fails), timers fall back to whole-command-buffer
-    // time.
+    // Optional per-pass timing via Metal timestamp counters; falls back to
+    // whole-command-buffer time when unsupported or sampling fails.
     void *timer_counter_set;      // id<MTLCounterSet> (+1 retained)
     bool timer_stage_sampling;    // pass-descriptor stage boundary sampling
     bool timer_draw_sampling;     // encoder draw boundary sampling (render)
@@ -194,17 +172,14 @@ struct pl_gpu_metal {
     bool timer_sampling_failed;   // permanent latch after allocation failure
     bool timer_force_fallback;    // test-only override; never clears failure
 
-    // Completed sample buffers recycled across command-buffer generations.
-    // Completion handlers return buffers here after resolving them; the lock
-    // protects concurrent handler/render-thread access.
+    // Completed sample buffers recycled across generations; handlers return
+    // them after resolving. The lock protects handler/render-thread access.
     atomic_flag timer_pool_lock;
     void *timer_pool_buffers[MTL_TIMER_POOL_MAX];
     unsigned num_timer_pool_buffers;
 
-    // Timers used by the current pending_cb, plus the counter sample-buffer
-    // segments filled while encoding that command buffer. Both are
-    // transferred to a completion handler when the command buffer is
-    // committed.
+    // Timers and sample-buffer segments for the current pending_cb; both
+    // transfer to a completion handler on commit.
     struct mtl_timer_entry *pending_timers;
     size_t num_pending_timers;
     size_t cap_pending_timers;
@@ -212,8 +187,8 @@ struct pl_gpu_metal {
     size_t num_timer_segments;
     size_t cap_timer_segments;
 
-    // Deferred asynchronous upload callbacks. Only the render thread mutates
-    // the list; completion handlers just mark their tasks ready.
+    // Deferred async callbacks; only the render thread mutates the list, while
+    // completion handlers mark tasks ready.
     struct mtl_callback_task *callbacks_head;
     struct mtl_callback_task *callbacks_tail;
     struct mtl_callback_task **cb_callbacks;
@@ -232,15 +207,14 @@ struct pl_gpu_metal {
     uint64_t stage_noop_signal;
     size_t stage_noop_noncurrent;
 
-    // Live external-texture caches/entries (tex_cache.m), invalidated when
-    // the gpu is destroyed.
+    // External-texture caches/entries (tex_cache.m); cleared on gpu destroy.
     struct pl_metal_tex_cache_t *tex_caches;
     struct mtl_tex_cache_entry *tex_cache_entries;
 
     bool failed;            // permanent backend failure
     bool is_failed;         // alias kept for source compatibility
 
-    struct mtl_shader_cache *shader_cache; // compiled Metal objects (gpu_pass.m)
+    struct mtl_shader_cache *shader_cache; // compiled objects (gpu_pass.m)
 
     struct pl_metal_t *metal; // owning public wrapper, for pl_metal_get()
 };
@@ -280,8 +254,7 @@ static inline MTLVertexFormat mtl_vertex_fmt(pl_fmt fmt)
     return fp->vtx;
 }
 
-// Per-texture private. Holds the MTLTexture (+1) and the last generation
-// that touched it (for synchronization/waits).
+// Per-texture private: owned MTLTexture and generation stamps for waits.
 struct pl_tex_metal {
     void *tex;          // id<MTLTexture> (+1 retained)
     uint64_t last_gen;      // latest (possibly pending) GPU touch or sentinel
@@ -292,8 +265,8 @@ struct pl_tex_metal {
     void *cache_entry;  // owning pl_metal_tex_cache entry, if acquired from one
 };
 
-// Per-buffer private. MTLBuffer is Shared-storage (host-coherent on Apple
-// unified memory), so pl_buf.data points straight at [buf contents].
+// Per-buffer private. Shared-storage MTLBuffer is host-coherent on Apple
+// unified memory, so pl_buf.data points straight at [buf contents].
 struct pl_buf_metal {
     void *buf;          // id<MTLBuffer> (+1 retained)
     void *texel_tex;    // id<MTLTexture> texture-buffer view (+1 retained)
@@ -310,7 +283,7 @@ struct pl_pass_metal {
     void *compute_pso;      // id<MTLComputePipelineState> (+1 retained)
     int push_constant_slot; // MSL [[buffer(N)]] for push consts, -1 if none
     int compute_threads[3]; // threadgroup size from GLSL local_size
-    NSUInteger max_threads_per_threadgroup; // cached pso.maxTotalThreadsPerThreadgroup
+    NSUInteger max_threads_per_threadgroup;
 };
 
 // Diagnostic counters for the per-GPU compiled shader/pipeline cache.
@@ -338,9 +311,8 @@ struct mtl_shader_cache_stats {
     bool archive_active;
 };
 
-// Internal creation entry point. `mtl_device`/`mtl_queue` are opaque ObjC
-// pointers (bridged from id<MTLDevice>/id<MTLCommandQueue>), retained by the
-// created gpu. Returns a finalized pl_gpu or NULL on failure.
+// Internal creation entry point. `mtl_device`/`mtl_queue` are bridged ObjC
+// pointers retained by the gpu; returns NULL on failure.
 pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue);
 
 // Format table setup (formats.m). Takes the mutable in-construction gpu.
@@ -351,7 +323,7 @@ size_t  mtl_max_texel_size(void);
 enum mtl_wait_result {
     MTL_WAIT_TIMEOUT = 0, // still in flight / timed out
     MTL_WAIT_DONE    = 1, // completed successfully
-    MTL_WAIT_FAILED  = 2, // terminal failure (failed/discarded gen or fatal GPU)
+    MTL_WAIT_FAILED  = 2, // terminal failure (failed/discarded or fatal GPU)
 };
 
 bool    metal_advance_cmd_buffer(struct pl_gpu_metal *p, bool wait);
@@ -413,7 +385,7 @@ static inline void metal_stamp_tex(struct pl_gpu_metal *p, pl_tex tex)
     tp->last_gen = p->current_gen;
 }
 
-// pl_gpu_fns slot implementations (defined across gpu.m / gpu_tex.m / gpu_pass.m).
+// pl_gpu_fns implementations (gpu.m / gpu_tex.m / gpu_pass.m).
 void    mtl_gpu_destroy(pl_gpu);
 bool    mtl_gpu_is_failed(pl_gpu);
 pl_tex  mtl_tex_create(pl_gpu, const struct pl_tex_params *);
@@ -457,11 +429,9 @@ const char *mtl_pass_cache_archive_path(pl_gpu);
 void    mtl_gpu_finish(pl_gpu);
 void    mtl_gpu_flush(pl_gpu);
 
-// Per-operation GPU timer registration (gpu.m). `begin` reserves timestamp
-// sample indices (or marks a whole-command-buffer fallback entry) and returns
-// a token used to attach/sample the encoder; failures cancel registration.
-// The first timed operation for a timer in a pending command buffer owns its
-// sample; reusing the same timer again in the same batch is a no-op.
+// Per-operation timer registration (gpu.m). `begin` reserves sample indices
+// (or a fallback entry) and returns a token for the encoder; failures cancel
+// registration. The first timed op per timer per pending command buffer wins.
 enum mtl_timer_op_kind {
     MTL_TIMER_OP_RENDER = 0,
     MTL_TIMER_OP_COMPUTE,
@@ -500,9 +470,8 @@ void mtl_timer_op_sample_compute(const struct mtl_timer_op *op,
 void mtl_timer_op_sample_blit(const struct mtl_timer_op *op,
                               id<MTLBlitCommandEncoder> enc, bool end);
 
-// Internal introspection/test seam: whether render-pass timers can use
-// per-pass counters, and a temporary fallback override (it cannot clear the
-// permanent allocation-failure latch).
+// Introspection/test seam for per-pass timer support; force-fallback cannot
+// clear the permanent sampling-failure latch.
 bool mtl_timer_per_pass_supported(pl_gpu gpu);
 void mtl_timer_force_fallback(pl_gpu gpu, bool force);
 

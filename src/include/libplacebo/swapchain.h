@@ -71,10 +71,9 @@ PL_API bool pl_swapchain_resize(pl_swapchain sw, int *width, int *height);
 // `pl_swapchain_frame.color_space`.
 //
 // Note: Calling this function a second time completely overrides any
-// previously specified hint. So calling this on {0} or NULL resets the
-// swapchain back to its initial/preferred colorspace. NULL is passed through
-// to the backend as a reset, allowing backends to select a preferred colorspace
-// (e.g. based on display capabilities).
+// previously specified hint. Calling it on {0} or NULL resets the swapchain
+// to its initial/preferred colorspace; NULL is forwarded to the backend so it
+// can select one based on e.g. display capabilities.
 //
 // Note: If `csp->transfer` is a HDR transfer curve but HDR metadata is left
 // unspecified, the HDR metadata defaults to `pl_hdr_metadata_hdr10`.
@@ -168,37 +167,32 @@ PL_API bool pl_swapchain_submit_frame(pl_swapchain sw);
 // `start_frame` blocked for should also be included).
 PL_API void pl_swapchain_swap_buffers(pl_swapchain sw);
 
-// Optional asynchronous presentation feedback. This reports what the display
-// compositor has actually observed presenting, not merely what was submitted,
-// and is therefore useful for display timing / frame pacing decisions.
-//
-// Swap ids are 1-based, strictly increasing in submission order. `swaps` counts
-// successfully submitted swaps so far (including swaps whose presentation has
-// not been observed yet). `presented_swap` is the most recent swap id observed
-// as presented on the display, or 0 if none. `presented_age_ns` is the age of
-// that presentation at the time of the query in nanoseconds (always >= 0),
-// measured against a monotonic host clock. On Metal this is CACurrentMediaTime(),
-// the same host clock as MTLDrawable.presentedTime.
+// Optional asynchronous presentation feedback reporting what the display
+// compositor actually presented, for display timing and frame pacing. Swap
+// ids are 1-based and strictly increasing in submission order. `swaps` counts
+// successfully submitted swaps so far, including those not yet observed as
+// presented. `presented_swap` is the latest swap id observed as presented, or
+// 0 if none. `presented_age_ns` is its age at query time in nanoseconds
+// (>= 0), measured against a monotonic host clock; on Metal this is
+// CACurrentMediaTime(), the same clock as MTLDrawable.presentedTime.
 struct pl_swapchain_present_info {
     uint64_t swaps;
     uint64_t presented_swap;
     int64_t presented_age_ns;
 };
 
-// Query the latest presentation feedback for this swapchain. This is
-// non-blocking and safe to call from any thread; it never waits for a
-// presentation callback or for the display.
+// Query the latest presentation feedback. Non-blocking and safe from any
+// thread; never waits for a presentation callback or the display.
 //
-// Returns true and fills `*out` if the swapchain supports presentation feedback
-// (and it was enabled for this swapchain), and at least one submitted swap has
-// been observed as actually presented. Returns false otherwise, in which case
-// `*out` is zero-initialized (also when `out` is NULL). Presentation callbacks
-// are asynchronous: feedback may initially be unavailable and can lag behind
-// `pl_swapchain_swap_buffers()`. Frames that are skipped or never presented
-// (for example with a reported presentation timestamp of zero) are ignored
-// and never advance `presented_swap`. Backends keep any presentation handler
-// state alive independently of the swapchain, so destroying the swapchain while
-// callbacks are still pending is safe and non-blocking.
+// Returns true and fills `*out` if the swapchain supports presentation
+// feedback (and it was enabled), and at least one submitted swap has been
+// observed as presented. Otherwise returns false and zeroes `*out` (also when
+// `out` is NULL). Callbacks are asynchronous, so feedback may initially be
+// unavailable and can lag behind `pl_swapchain_swap_buffers()`. Skipped or
+// never-presented frames (e.g. a zero presentation timestamp) are ignored and
+// never advance `presented_swap`. Backends keep presentation handler state
+// alive independently of the swapchain, so destroying the swapchain with
+// pending callbacks is safe and non-blocking.
 PL_API bool pl_swapchain_get_present_info(pl_swapchain sw,
                                           struct pl_swapchain_present_info *out);
 

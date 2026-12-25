@@ -15,18 +15,9 @@
  * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Metal GPU backend — passes (shaders + pipelines).
- *
- * Pipeline: GLSL → SPIR-V (libplacebo's pl_spirv) → MSL (SPIRV-Cross)
- *           → MTLLibrary → MTLRenderPipelineState / MTLComputePipelineState.
- *
- * Binding model: libplacebo assigns globally unique descriptor bindings (all
- * descriptor types share one namespace, see mtl_desc_namespace). Textures and
- * samplers use the descriptor binding directly; uniform/storage buffers use
- * binding + METAL_DESC_BUF_BASE; push constants use a fixed slot and vertex
- * data uses buffer slot 0.
- *
- * MRC (no -fobjc-arc): objects are explicitly retained/released.
+/* Metal GPU backend — passes: GLSL → SPIR-V → MSL → pipelines.
+ * Bindings share one namespace; buffers offset by METAL_DESC_BUF_BASE;
+ * push constants/vertex data use fixed slots. MRC: manual retain/release.
  */
 
 #import <Metal/Metal.h>
@@ -49,14 +40,14 @@
 #define METAL_PUSH_CONST_SLOT     7
 #define METAL_VERTEX_BUF_SLOT     0
 
-// libplacebo numbers all descriptors in one shared space → unique bindings.
+// All descriptor types share one binding namespace.
 int mtl_desc_namespace(pl_gpu gpu, enum pl_desc_type type)
 {
     (void) gpu; (void) type;
     return 0;
 }
 
-// ----------------------------------------------------------- small mappings
+// Helper mappings
 
 static MTLBlendFactor mtl_blend_factor(enum pl_blend_mode m)
 {
@@ -113,7 +104,7 @@ static id<MTLSamplerState> mtl_get_sampler(pl_gpu gpu,
     return s;
 }
 
-// ------------------------------------------------------- shader compilation
+// Shader compilation
 
 struct mtl_stage_cache_entry {
     bool valid;
@@ -286,8 +277,7 @@ static void mtl_archive_clear(struct mtl_shader_cache *sc, bool disable)
 
 static void mtl_archive_taint(struct mtl_shader_cache *sc)
 {
-    // Drop the poisoned in-memory archive without touching any good file on
-    // disk; keep archive_tainted set as a hard barrier for serialization.
+    // Drop poisoned in-memory archive; archive_tainted blocks serialization.
     mtl_archive_clear(sc, true);
     sc->archive_attempted = true;
     sc->archive_tainted = true;
@@ -308,8 +298,7 @@ void mtl_pass_cache_on_failure_priv(struct pl_gpu_metal *p)
     if (!sc)
         return;
     mtl_shader_cache_clear_entries(sc);
-    // Never persist or delete the shared archive on GPU failure; just drop
-    // our in-memory handle and stop using it for the rest of this session.
+    // GPU failure: drop shared archive for this session, never touching disk.
     mtl_archive_clear(sc, true);
     sc->stats.invalidations++;
 }
@@ -347,8 +336,7 @@ void mtl_pass_cache_set_key_version(pl_gpu gpu, uint64_t version)
     struct mtl_shader_cache *sc = mtl_shader_cache_get(gpu, true);
     if (!sc || sc->key_version == version)
         return;
-    // Changing the key version changes the archive identity. Flush any dirty
-    // archive under its old identity before switching to a new one.
+    // Flush dirty archive under old identity before changing key version.
     if (sc->archive && !metal_is_failed(p))
         mtl_archive_serialize(gpu, sc);
     mtl_archive_clear(sc, false);
@@ -639,8 +627,7 @@ static unsigned mtl_msl_version(void)
     return SPVC_MAKE_MSL_VERSION(2, 2, 0);
 }
 
-// Keep the Metal language version aligned with the MSL version emitted by
-// SPIRV-Cross, instead of relying on the driver's default (newest) version.
+// Match MSL version emitted by SPIRV-Cross, not the driver's default.
 static MTLLanguageVersion mtl_language_version(void)
 {
     if (@available(macOS 15.0, *)) return MTLLanguageVersion3_2;
@@ -692,8 +679,8 @@ static uint64_t mtl_stage_cache_key(pl_gpu gpu,
         pl_hash_merge(&key, (uint64_t) desc->binding);
         pl_hash_merge(&key, (uint64_t) desc->access);
     }
-    // Metal specialization constants are not wired up yet, but hash their
-    // metadata and backing data so enabling them later cannot reuse stale MSL.
+    // Hash unused specialization metadata/data so enabling support later
+    // cannot reuse stale MSL.
     pl_hash_merge(&key, (uint64_t) params->num_constants);
     for (int i = 0; i < params->num_constants; i++) {
         const struct pl_constant *c = &params->constants[i];
@@ -752,11 +739,9 @@ static uint64_t mtl_pipeline_cache_key(struct pl_gpu_metal *p,
     return key;
 }
 
-// MTLBinaryArchive only supports URL serialization, so it cannot be stored
-// as opaque bytes in pl_cache. Persistence is opt-in via PL_METAL_ARCHIVE_DIR
-// (or the internal directory setter). Archives are versioned by identity and
-// protected by a directory-wide advisory lock; conflicts are skipped instead
-// of overwriting updates from another instance.
+// MTLBinaryArchive serializes by URL, so opt-in via PL_METAL_ARCHIVE_DIR.
+// Archive names encode full identity; a directory-wide lock serializes writes
+// and conflicts from another instance are skipped instead of overwriting.
 static bool mtl_ns_to_path(NSString *ns, char *buf, size_t size)
 {
     return ns && [ns getFileSystemRepresentation:buf maxLength:size];
@@ -1417,7 +1402,6 @@ static bool mtl_make_library(pl_gpu gpu, const char *msl, const char *entry,
         }
         MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
         options.languageVersion = mtl_language_version();
-        // Match the historical default of fast math, now explicit.
         if (@available(macOS 15.0, *)) {
             options.mathMode = MTLMathModeFast;
         } else {
@@ -1588,9 +1572,8 @@ static bool mtl_compile_stage(pl_gpu gpu, void *tmp,
         } else {
             entry = "main";
         }
-        // Use a unique entry point name per shader stage cache key. Otherwise
-        // separate source-compiled MTLLibraries all export "main0", which can
-        // confuse MTLBinaryArchive when it persists multiple pipelines.
+        // Unique entry point per cache key; separate source MTLLibraries all
+        // export "main0", which confuses MTLBinaryArchive.
         snprintf(entry_name, sizeof(entry_name), "mtl_%016"PRIx64, key);
         if (sc && sc->test_fail_next_rename) {
             sc->test_fail_next_rename = false;
@@ -1740,9 +1723,8 @@ static void mtl_log_compile(pl_gpu gpu, const char *stage,
              st->cross_ms, st->mtllib_ms, pso_ms);
 }
 
-// Validate a compiled compute pipeline's static local_size against the limit
-// reported by that specific MTLComputePipelineState. The limit is cached in
-// pl_pass_metal so dispatch does not need to query Metal again.
+// Validate static local_size against this pipeline's cached Metal limit, so
+// dispatch does not query Metal again.
 static bool mtl_validate_compute_threadgroup(pl_gpu gpu,
                                              const struct pl_pass_metal *pm)
 {
@@ -1761,7 +1743,7 @@ static bool mtl_validate_compute_threadgroup(pl_gpu gpu,
     return true;
 }
 
-// ------------------------------------------------------------ pass lifecycle
+// Pass lifecycle
 
 void mtl_pass_destroy(pl_gpu gpu, pl_pass pass)
 {
@@ -1908,7 +1890,7 @@ pl_pass mtl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
 
                 pm->render_pso = (__bridge void *) pso; // +1 from new
                 mtl_pipeline_cache_insert(sc, pkey, pm->render_pso, NULL, 0);
-                // pso_ms is the shared raster pipeline cost, reported per stage.
+                // Shared raster PSO time, reported per stage.
                 mtl_log_compile(gpu, "vertex", &vert, pso_ms);
                 mtl_log_compile(gpu, "fragment", &frag, pso_ms);
                 ok = true;
@@ -2014,7 +1996,7 @@ error:
     return pass;
 }
 
-// ------------------------------------------------------------------ pass run
+// Pass execution
 
 static void pass_run_failed(pl_gpu gpu, const char *what)
 {

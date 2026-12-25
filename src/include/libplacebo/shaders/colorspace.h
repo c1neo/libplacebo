@@ -188,11 +188,10 @@ struct pl_peak_detect_params {
     // Setting this to 0.0 (or a negative value) disables this functionality.
     float black_cutoff;
 
-    // Allows the peak detection result to be delayed by a frame (or more if
-    // the GPU is running behind), avoiding a host wait on GPU readback on
-    // backends that support non-blocking buffer polling (other backends may
-    // still block internally), at the cost of introducing the possibility of
-    // flickers on transitions. Disabled by default.
+    // Allows the peak detection result to be delayed by a frame (or more under
+    // GPU backpressure), avoiding host waits on GPU readback on backends that
+    // support non-blocking polling (others may still block internally). May
+    // introduce flicker on transitions. Disabled by default.
     bool allow_delayed;
 
     // --- Deprecated / removed fields
@@ -237,12 +236,11 @@ PL_API bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
 // the detected dynamic HDR metadata parameters. The other fields of
 // `metadata` are not written to. Returns whether or not any values were
 // written. If not, the values are left untouched, so this can be used to
-// safely update `pl_hdr_metadata` values in-place. This function blocks when
-// `allow_delayed` is false to read the current frame's result; when
-// `allow_delayed` is true it consumes results that have already completed
-// (possibly lagging by a frame, or more under GPU backpressure or if older
-// pending frames are drained when the ring is exhausted). Backends without
-// non-blocking buffer polling may still block internally on readback.
+// safely update `pl_hdr_metadata` values in-place. Blocks when `allow_delayed`
+// is false to read the current frame's result; when true it consumes completed
+// results and may lag behind by a frame (or more under GPU backpressure,
+// draining older pending results if the ring is exhausted). Backends without
+// non-blocking polling may still block internally on readback.
 PL_API bool pl_get_detected_hdr_metadata(const pl_shader_obj state,
                                          struct pl_hdr_metadata *metadata);
 

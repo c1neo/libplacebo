@@ -1,8 +1,4 @@
-/* Metal backend conformance tests.
- *
- * Exercises formats, buffers, textures, uploads, passes, timers, callbacks,
- * swapchain behavior, and MetalFX through the public libplacebo API.
- */
+/* Metal backend conformance tests. */
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -197,21 +193,17 @@ static pl_pass metal_heavy_compute_pass(pl_gpu gpu, int local_size)
 
 static void metal_workgroup_limit_tests(pl_gpu gpu)
 {
-    // Advertised generator limits must never exceed the device dimensions.
+    // Generator limits must not exceed device dimensions.
     id<MTLDevice> dev = mtl_device(gpu);
     MTLSize dev_max = dev.maxThreadsPerThreadgroup;
     REQUIRE(gpu->glsl.max_group_size[0] <= dev_max.width);
     REQUIRE(gpu->glsl.max_group_size[1] <= dev_max.height);
     REQUIRE(gpu->glsl.max_group_size[2] <= dev_max.depth);
 
-    // Compute pass with a full 512-thread group (the generator cap), then
-    // dispatch multiple groups and verify both the cached pipeline limit and
-    // all output indices.
     metal_compute_fill_verify(gpu, 512, 1, 2, 1);
     metal_compute_fill_verify(gpu, 32, 16, 1, 1);
 
-    // Explicit passes are allowed to use sizes above the generator cap when
-    // the compiled pipeline's own maxTotalThreadsPerThreadgroup supports it.
+    // Explicit passes may exceed generator limits if the pipeline allows it.
     pl_pass probe = metal_compute_fill_pass(gpu, 32, 1, 1);
     REQUIRE(probe);
     struct pl_pass_metal *probe_pm = PL_PRIV(probe);
@@ -220,12 +212,10 @@ static void metal_workgroup_limit_tests(pl_gpu gpu)
     if (probe_max >= 1024 && dev_max.width >= 1024)
         metal_compute_fill_verify(gpu, 1024, 1, 1, 1);
 
-    // A register-heavy kernel with a larger local_size than its pipeline
-    // limit must fail at pass creation instead of silently dispatching.
+    // Over-limit heavy kernel must fail at pass creation.
     pl_pass heavy = metal_heavy_compute_pass(gpu, 512);
     if (heavy) {
-        // Some future GPU may fit this kernel at 512 threads; in that case
-        // its cached limit must genuinely cover the requested size.
+        // If the kernel fits, its cached limit must cover the request.
         struct pl_pass_metal *hpm = PL_PRIV(heavy);
         REQUIRE(hpm->max_threads_per_threadgroup >= 512);
         pl_pass_destroy(gpu, &heavy);
@@ -260,8 +250,7 @@ static void metal_cached_limit_failure_test(pl_log log)
     ));
     REQUIRE(buf);
 
-    // Simulate a cached limit lower than the pass's local size to exercise
-    // the cached validation seam without needing a GPU-specific heavy shader.
+    // Lower the cached limit below local size to exercise validation seam.
     pm->max_threads_per_threadgroup = 31;
     pl_pass_run(gpu, pl_pass_run_params(
         .pass = pass,
@@ -458,8 +447,7 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
     REQUIRE(rgba32f && rgba8 && r32f);
     enum { N = 4 };
 
-    // Every format advertising texel-buffer support must be able to create a
-    // buffer-backed texture view, and vertex-only formats must not advertise it.
+    // Every advertised texel-buffer format must create a backing buffer.
     int num_uniform = 0, num_storage = 0;
     for (int i = 0; i < gpu->num_formats; i++) {
         pl_fmt fmt = gpu->formats[i];
@@ -488,7 +476,7 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
     REQUIRE_CMP(num_uniform, >, 0, "d");
     REQUIRE_CMP(num_storage, >, 0, "d");
 
-    // Vertex-only and unsupported formats cannot be used as texel buffers.
+    // Vertex-only and unsupported formats reject texel buffers.
     pl_fmt rgb32f = pl_find_named_fmt(gpu, "rgb32f");
     pl_fmt bgr10a2 = pl_find_named_fmt(gpu, "bgr10a2");
     REQUIRE(rgb32f && bgr10a2);
@@ -512,8 +500,7 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
     pl_dispatch dp = pl_dispatch_create(gpu->log, gpu);
     REQUIRE(dp);
 
-    // Exercise a shader for every advertised texel-buffer format to ensure
-    // the SPIRV-Cross texture_buffer/MSL format combination is valid.
+    // Exercise every advertised texel-buffer format through SPIRV-Cross.
     pl_tex out_tex[3] = { 0 };
     const char *out_names[3] = { "rgba32f", "rgba32u", "rgba32i" };
     static const uint8_t zeros[N * 16] = { 0 };
@@ -633,7 +620,6 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
     for (int i = 0; i < 3; i++)
         pl_tex_destroy(gpu, &out_tex[i]);
 
-    // Uniform texel buffer read in a compute shader.
     {
         float src_data[N * 4];
         for (int i = 0; i < N * 4; i++)
@@ -679,7 +665,6 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
         pl_buf_destroy(gpu, &src);
     }
 
-    // Storage texel buffer writes and read-modify-write access.
     {
         pl_buf dst = pl_buf_create(gpu, pl_buf_params(
             .size = N * sizeof(float),
@@ -709,7 +694,6 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
         for (int i = 0; i < N; i++)
             REQUIRE_FEQ(got[i], (float) i + 1.5f, 1e-6);
 
-        // Read-modify-write in place.
         sh = pl_dispatch_begin(dp);
         REQUIRE(sh_try_compute(sh, N, 1, false, 0));
         buf = sh_desc(sh, (struct pl_shader_desc) {
@@ -732,7 +716,6 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
         pl_buf_destroy(gpu, &dst);
     }
 
-    // Uniform texel buffer sampled from a raster fragment shader.
     {
         static const uint8_t texel[4] = { 64, 128, 191, 255 };
         pl_buf buf = pl_buf_create(gpu, pl_buf_params(
@@ -794,8 +777,7 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
         pl_buf_destroy(gpu, &buf);
     }
 
-    // Small and odd-sized buffers exercise row-byte alignment and both CPU
-    // cache modes of the backing MTLBuffer.
+    // Odd sizes cover row-byte alignment and both CPU cache modes.
     {
         static const struct { const char *name; uint8_t fill; } cases[] = {
             { "r8", 0x80 }, { "rg8", 0x40 }, { "rgb10a2", 0x33 },
@@ -849,7 +831,6 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
         pl_tex_destroy(gpu, &out);
     }
 
-    // Packed and swizzled texel-buffer formats must return correct values.
     {
         struct {
             const char *name;
@@ -899,7 +880,6 @@ static void metal_texel_buffer_tests(pl_gpu gpu)
         pl_tex_destroy(gpu, &out);
     }
 
-    // Integer texel-buffer readback.
     {
         pl_fmt fmt = pl_find_named_fmt(gpu, "rgba8u");
         REQUIRE(fmt);
@@ -939,7 +919,7 @@ static void metal_blit_1d_3d_tests(pl_gpu gpu)
     REQUIRE(rgba8 && bgra8);
     REQUIRE(gpu->limits.blittable_1d_3d);
 
-    // 1D texture blit with scaling (compute emulation, 2D height-1 storage).
+    // 1D blit is compute-emulated over 2D height-1 storage.
     {
         enum { SW = 8, DW = 4 };
         uint8_t src[SW * 4];
@@ -969,7 +949,7 @@ static void metal_blit_1d_3d_tests(pl_gpu gpu)
         for (int x = 0; x < DW; x++)
             REQUIRE_MEMEQ(&out[x * 4], &src[(x * 2 + 1) * 4], 4);
 
-        // Flipped 1D blit also exercises the compute sampling path.
+        // Flipped 1D blit also exercises compute sampling.
         pl_tex_blit(gpu, pl_tex_blit_params(
             .src = s, .dst = d,
             .src_rc = { .x0 = SW, .x1 = 0 },
@@ -1023,7 +1003,6 @@ static void metal_blit_1d_3d_tests(pl_gpu gpu)
         pl_tex_destroy(gpu, &tex);
     }
 
-    // 3D texture blit with format conversion (bgra8 -> rgba8).
     {
         enum { W = 2, H = 2, D = 2 };
         uint8_t src[W * H * D * 4];
@@ -1059,7 +1038,6 @@ static void metal_blit_1d_3d_tests(pl_gpu gpu)
         pl_tex_destroy(gpu, &s);
     }
 
-    // 1D source to 2D scaled destination with a swizzled destination format.
     {
         enum { SW = 8, DW = 4, DH = 2 };
         uint8_t src[SW * 4];
@@ -1101,7 +1079,6 @@ static void metal_blit_1d_3d_tests(pl_gpu gpu)
         pl_tex_destroy(gpu, &s);
     }
 
-    // 3D source to 2D destination with cropping and format conversion.
     {
         enum { W = 4, H = 4, D = 2, DW = 2, DH = 2 };
         uint8_t src[W * H * D * 4];
@@ -1187,7 +1164,6 @@ static void metal_import_dimensional_tests(pl_gpu gpu)
     pl_fmt bgra8 = pl_find_named_fmt(gpu, "bgra8");
     REQUIRE(rgba8 && bgra8);
 
-    // 1D export/import, blit source and destination, and clear.
     {
         enum { W = 8 };
         uint8_t src[W * 4];
@@ -1243,7 +1219,6 @@ static void metal_import_dimensional_tests(pl_gpu gpu)
         }
         pl_tex_destroy(gpu, &dst);
 
-        // 2D row blitted into the imported 1D destination.
         pl_tex row = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = 1, .format = rgba8,
             .blit_src = true, .host_writable = true,
@@ -1268,7 +1243,6 @@ static void metal_import_dimensional_tests(pl_gpu gpu)
         pl_tex_destroy(gpu, &exp);
     }
 
-    // 3D export/import, blit source and destination, and clear.
     {
         enum { W = 2, H = 2, D = 2 };
         uint8_t src[W * H * D * 4];
@@ -1301,7 +1275,6 @@ static void metal_import_dimensional_tests(pl_gpu gpu)
         ));
         REQUIRE(imp);
 
-        // Crop slice z=1 into a 2D BGRA destination.
         pl_tex dst = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = H, .format = bgra8,
             .blit_dst = true, .host_readable = true,
@@ -1329,7 +1302,6 @@ static void metal_import_dimensional_tests(pl_gpu gpu)
         }
         pl_tex_destroy(gpu, &dst);
 
-        // Blit a 2D slice into the imported 3D destination.
         pl_tex slice = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = H, .format = rgba8,
             .blit_src = true, .host_writable = true,
@@ -1378,8 +1350,7 @@ static void metal_import_dimensional_tests(pl_gpu gpu)
         pl_tex_destroy(gpu, &exp);
     }
 
-    // 1D -> imported 2D destination without shader-write usage uses the
-    // temporary storage-render fallback.
+    // 1D -> imported 2D without shader-write uses storage-render fallback.
     {
         enum { W = 4, H = 2 };
         MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
@@ -1458,19 +1429,16 @@ static void metal_import_dimensional_tests(pl_gpu gpu)
         };
 
         enum pl_log_level prev = pl_log_level_update(gpu->log, PL_LOG_NONE);
-        // 2D height > 1 cannot represent a 1D texture.
         pl_tex bad = pl_tex_create(gpu, pl_tex_params(
             .w = 4, .format = rgba8,
             .import_handle = PL_HANDLE_MTL_TEX, .shared_mem = bad_sm,
         ));
         REQUIRE(!bad);
-        // 2D texture cannot represent a 3D texture.
         bad = pl_tex_create(gpu, pl_tex_params(
             .w = 4, .h = 4, .d = 2, .format = rgba8,
             .import_handle = PL_HANDLE_MTL_TEX, .shared_mem = bad_sm,
         ));
         REQUIRE(!bad);
-        // 3D texture cannot represent a 2D texture.
         pl_tex exp3 = pl_tex_create(gpu, pl_tex_params(
             .w = 2, .h = 2, .d = 2, .format = rgba8,
             .export_handle = PL_HANDLE_MTL_TEX,
@@ -1600,7 +1568,7 @@ static void metal_fx_tests(pl_gpu gpu)
     REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
         .tex = src, .ptr = pixels)));
 
-    // No host flags/initial data/export => MTLStorageModePrivate.
+    // No host/export usage implies MTLStorageModePrivate.
     pl_tex dst = pl_tex_create(gpu, pl_tex_params(
         .w = OUT, .h = OUT, .format = fmt,
         .storable = true, .renderable = true, .blit_src = true,
@@ -1655,8 +1623,7 @@ static void metal_fx_tests(pl_gpu gpu)
     REQUIRE(fabsf(b - 0.5f) < 0.1f);
     REQUIRE(a > 0.9f);
 
-    // A failed generation touching src/dst must make MetalFX refuse to
-    // operate on those stale resources.
+    // Failed generation touching src/dst must make MetalFX reject them.
     struct pl_gpu_metal *gp = PL_PRIV(gpu);
     mtl_test_inject_cb_error(gp, 1);
     REQUIRE(pl_metal_fx_upscale(fx, gpu, src, dst));
@@ -1766,7 +1733,6 @@ static void metal_timer_tests(pl_gpu gpu)
         .scissors = { 0, 0, W, H },
     };
 
-    // Completion-driven sample after an explicit flush.
     pl_timer timer = pl_timer_create(gpu);
     REQUIRE(timer);
     rp.timer = timer;
@@ -1778,7 +1744,6 @@ static void metal_timer_tests(pl_gpu gpu)
     REQUIRE(ns_flush > 0);
     REQUIRE(pl_timer_query(gpu, timer) == 0);
 
-    // Subsequent pass + finish yields another sample, then drains empty.
     pl_pass_run(gpu, &rp);
     pl_gpu_finish(gpu);
     uint64_t ns_finish = metal_wait_timer(gpu, timer);
@@ -1787,8 +1752,7 @@ static void metal_timer_tests(pl_gpu gpu)
     REQUIRE(ns_finish > 0);
     REQUIRE(pl_timer_query(gpu, timer) == 0);
 
-    // Reusing a timer twice within one command buffer must not duplicate;
-    // the first timed pass owns the single sample for that batch.
+    // Reusing a timer twice in one batch yields one sample.
     pl_pass_run(gpu, &rp);
     pl_pass_run(gpu, &rp);
     pl_gpu_finish(gpu);
@@ -1796,7 +1760,6 @@ static void metal_timer_tests(pl_gpu gpu)
     REQUIRE(pl_timer_query(gpu, timer) == 0);
     pl_timer_destroy(gpu, &timer);
 
-    // Destroy a timer before its command buffer is committed.
     pl_timer rp_timer = pl_timer_create(gpu);
     REQUIRE(rp_timer);
     rp.timer = rp_timer;
@@ -1804,7 +1767,7 @@ static void metal_timer_tests(pl_gpu gpu)
     pl_timer_destroy(gpu, &rp_timer);
     pl_gpu_finish(gpu);
 
-    // Destroy a timer after commit while completion handler may still run.
+    // Destroy timer after commit while completion may still run.
     pl_timer inflight = pl_timer_create(gpu);
     REQUIRE(inflight);
     rp.timer = inflight;
@@ -1878,8 +1841,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
         .scissors = { 0, 0, BALL, BALL },
     };
 
-    // Warm up pipelines/targets so first-use Metal pipeline JIT work does not
-    // dominate or skew the measured pass timings.
+    // Warm up pipelines/targets to exclude JIT from timings.
     pl_pass_run(gpu, &rp_med);
     pl_pass_run(gpu, &rp_heavy);
     pl_pass_run(gpu, &rp_compute);
@@ -1893,8 +1855,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
     printf("metal: per-pass timer sampling %s\n",
            per_pass ? "enabled" : "unsupported (using fallback)");
 
-    // Cancelled reservations must never reuse consumed sample indices, even
-    // if an encoder/descriptor may already have referenced them.
+    // Cancelled reservations must not reuse consumed sample indices.
     pl_timer t_cancel = pl_timer_create(gpu);
     REQUIRE(t_cancel);
     struct mtl_timer_op cancel_op =
@@ -1913,15 +1874,13 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
         mtl_timer_op_cancel(gpu, &cancel_op);
     }
     pl_timer_destroy(gpu, &t_cancel);
-    // Commit an untimed operation to retire any cancelled sample buffer.
+    // Commit untimed work to retire cancelled sample buffers.
     pl_pass_run(gpu, &rp_med);
     pl_gpu_flush(gpu);
     pl_gpu_finish(gpu);
 
     struct pl_pass_run_params rp;
-    // Warm up the timed sampling path too (sample-buffer descriptors and the
-    // sampled shader pipeline variants) so one-time setup/JIT does not skew
-    // per-pass timings relative to fallback timings.
+    // Warm up timed sampling path to exclude setup/JIT costs.
     for (int w = 0; w < 2; w++) {
         pl_timer tw1 = pl_timer_create(gpu);
         pl_timer tw2 = pl_timer_create(gpu);
@@ -1946,8 +1905,6 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
         pl_timer_destroy(gpu, &tw1);
     }
 
-    // Two sequential passes (one heavier) and a compute pass with distinct
-    // timers in a single command buffer.
     pl_timer t_med = pl_timer_create(gpu);
     pl_timer t_heavy = pl_timer_create(gpu);
     pl_timer t_compute = pl_timer_create(gpu);
@@ -1962,8 +1919,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
     rp = rp_compute;
     rp.timer = t_compute;
     pl_pass_run(gpu, &rp);
-    // Untimed ballast work ensures the whole-buffer fallback interval is
-    // comfortably larger than any single per-pass sample.
+    // Untimed ballast keeps fallback interval larger than each sample.
     pl_pass_run(gpu, &rp_ballast);
     pl_gpu_flush(gpu);
 
@@ -1989,7 +1945,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
         REQUIRE(ns_med == ns_heavy && ns_heavy == ns_compute);
     }
 
-    // Capture whole-command-buffer fallback timing for the same three ops.
+    // Measure whole-buffer fallback for the same three ops.
     mtl_timer_force_fallback(gpu, true);
     pl_timer t_fb_med = pl_timer_create(gpu);
     pl_timer t_fb_heavy = pl_timer_create(gpu);
@@ -2017,8 +1973,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
     REQUIRE(ns_fb > 0);
     REQUIRE(ns_fb == ns_fb_heavy && ns_fb == ns_fb_compute);
     if (per_pass) {
-        // Per-pass samples must lie strictly inside the whole-buffer
-        // interval, so whole-buffer fallback cannot masquerade as per-pass.
+        // Per-pass samples must nest strictly inside fallback interval.
         REQUIRE(ns_med < ns_fb);
         REQUIRE(ns_heavy < ns_fb);
         if (compute_per_pass) {
@@ -2033,8 +1988,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
     pl_timer_destroy(gpu, &t_fb_heavy);
     pl_timer_destroy(gpu, &t_fb_med);
 
-    // Timer destroyed after flush but before completion while another timer
-    // from the same batch stays alive.
+    // Destroy timer after flush while sibling timer remains alive.
     pl_timer doomed = pl_timer_create(gpu);
     pl_timer survivor = pl_timer_create(gpu);
     REQUIRE(doomed && survivor);
@@ -2053,8 +2007,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
     REQUIRE(pl_timer_query(gpu, survivor) == 0);
     pl_timer_destroy(gpu, &survivor);
 
-    // Multi-segment test: >128 timed operations in one command buffer must
-    // span multiple sample-buffer segments and still resolve every timer.
+    // >128 timed ops in one batch must span multiple segments.
     enum { TSIZE = 8, TIMER_BATCH = 130 };
     pl_tex tiny = pl_tex_create(gpu, pl_tex_params(
         .w = TSIZE, .h = TSIZE, .format = rgba8, .renderable = true,
@@ -2095,7 +2048,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
     free(timers);
 
     if (per_pass) {
-        // Completed segments are pooled (bounded) and reused across batches.
+        // Completed segments are pooled (bounded) for reuse.
         REQUIRE(mp->num_timer_pool_buffers >= 1);
         REQUIRE(mp->num_timer_pool_buffers <= MTL_TIMER_POOL_MAX);
         unsigned pooled = mp->num_timer_pool_buffers;
@@ -2111,9 +2064,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
         pl_timer_destroy(gpu, &t_reuse);
     }
 
-    // Simulate a device with no stage-boundary sampling and no supported
-    // encoder-boundary sampling points: timers must skip sampling cleanly and
-    // use the whole-command-buffer fallback.
+    // With no sampling points, timers skip sampling and use fallback.
     bool saved_stage = mp->timer_stage_sampling;
     bool saved_draw = mp->timer_draw_sampling;
     bool saved_dispatch = mp->timer_dispatch_sampling;
@@ -2156,8 +2107,7 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
     pl_timer_destroy(gpu, &t_v2);
     pl_timer_destroy(gpu, &t_v1);
 
-    // Restore capabilities, then verify the test override cannot clear a
-    // permanent allocation-failure latch.
+    // Restore caps; override cannot clear permanent sampling failure.
     mp->timer_stage_sampling = saved_stage;
     mp->timer_draw_sampling = saved_draw;
     mp->timer_dispatch_sampling = saved_dispatch;
@@ -2207,7 +2157,7 @@ static void metal_upload_timer_tests(pl_gpu gpu)
     uint8_t *ballast_src = calloc(1, ballast_size);
     REQUIRE(small_src && large_src && ballast_src);
 
-    // Warm up private-storage upload blits, including the timed sampling path.
+    // Warm up timed private-storage upload path.
     REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
         .tex = small, .ptr = small_src,
     )));
@@ -2264,7 +2214,7 @@ static void metal_upload_timer_tests(pl_gpu gpu)
     else
         REQUIRE(ns_large == ns_small);
 
-    // Compare against whole-command-buffer fallback for the same uploads.
+    // Compare against whole-buffer fallback for the same uploads.
     mtl_timer_force_fallback(gpu, true);
     pl_timer t_fb_small = pl_timer_create(gpu);
     pl_timer t_fb_large = pl_timer_create(gpu);
@@ -2310,7 +2260,7 @@ static void metal_upload_tests(pl_gpu gpu)
     REQUIRE(rgba8);
     enum { W = 8, H = 8 };
 
-    // Host-writable-only texture is private storage and uploaded via blit.
+    // Host-writable-only texture uploads via blit to private storage.
     {
         pl_tex tex = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = H, .format = rgba8,
@@ -2360,7 +2310,6 @@ static void metal_upload_tests(pl_gpu gpu)
         printf("metal: private-storage staged upload ok\n");
     }
 
-    // Direct buffer-source upload into a sub-rectangle with padded pitch.
     {
         pl_tex tex = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = H, .format = rgba8,
@@ -2416,7 +2365,6 @@ static void metal_upload_tests(pl_gpu gpu)
         printf("metal: buffer-source subrect upload ok\n");
     }
 
-    // 3D upload with padded row/depth pitches.
     {
         enum { DW = 4, DH = 4, DD = 4, RP = 32, DP = 5 * RP };
         pl_tex tex = pl_tex_create(gpu, pl_tex_params(
@@ -2465,13 +2413,13 @@ static void metal_upload_trim_tests(pl_gpu gpu)
     REQUIRE(rgba8);
 
     pl_gpu_finish(gpu);
-    // Start from a clean staging pool so reuse/pointer checks are exact.
+    // Start from a clean staging pool for exact reuse checks.
     mtl_stage_pool_destroy(p);
     struct mtl_upload_memory_stats base;
     mtl_upload_memory_stats(p, &base);
     REQUIRE(base.stage_bufs == 0 && base.stage_bytes == 0);
 
-    // ---------------- normal uploads reuse retained staging slots ----------
+    // Normal uploads reuse retained staging slots.
     {
         enum { W = 64, H = 64, SIZE = W * H * 4 };
         pl_tex tex = pl_tex_create(gpu, pl_tex_params(
@@ -2509,8 +2457,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         )));
         REQUIRE_MEMEQ(src, out, sizeof(src));
 
-        // Second generation must reuse the same retained staging buffer and
-        // capacity (not merely stay within the same totals).
+        // Second generation reuses the same staging buffer and capacity.
         for (int i = 0; i < SIZE; i++)
             src[i] = (uint8_t) (255 - i * 3);
         REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
@@ -2546,7 +2493,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         printf("metal: staging reuse pointer/capacity ok\n");
     }
 
-    // ------- idle oversized-but-under-budget staging release via finish ---
+    // Idle oversized staging is released on finish.
     {
         enum { W = 256, H = 160, SIZE = (size_t) W * H * 4 };
         uint8_t *src = pl_alloc(NULL, SIZE);
@@ -2607,7 +2554,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
                oversized_cap);
     }
 
-    // ------- many small completed buffers are bounded (idle + active) -----
+    // Small staging buffers are bounded for idle and active pools.
     {
         enum { W = 256, H = 128, SIZE = W * H * 4 };
         enum { UPLOADS = 40 };
@@ -2621,8 +2568,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         REQUIRE(src && out);
         memset(src, 0x19, SIZE);
 
-        // One uncommitted generation -> idle finish path must enforce both
-        // count and aggregate-byte caps for small (<= KEEP_SMALL) buffers.
+        // Idle finish enforces count and byte caps for small buffers.
         pl_gpu_finish(gpu);
         for (int i = 0; i < UPLOADS; i++) {
             REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
@@ -2647,8 +2593,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         )));
         REQUIRE_MEMEQ(src, out, SIZE);
 
-        // Second batch -> automatic active trim after generation wait must
-        // enforce the same caps without waiting for pl_gpu_finish().
+        // Active trim enforces the same caps without pl_gpu_finish().
         memset(src, 0x73, SIZE);
         for (int i = 0; i < UPLOADS; i++) {
             REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
@@ -2680,7 +2625,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
                UPLOADS);
     }
 
-    // ---------------- oversized staging is trimmed after large job ---------
+    // Oversized staging is trimmed after a large job.
     {
         enum { W = 4096, H = 4096, SIZE = (size_t) W * H * 4 };
         uint8_t *src = pl_alloc(NULL, SIZE);
@@ -2728,8 +2673,8 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         void *big_ptr = big_slot->buf;
         size_t big_cap = big_slot->capacity;
 
-        // Non-idle trim must not release the uncommitted current generation,
-        // though it may drop completed non-current slots while over budget.
+        // Non-idle trim preserves the current generation while dropping
+        // completed non-current slots over budget.
         mtl_upload_memory_trim(p, false);
         struct mtl_upload_memory_stats pending;
         mtl_upload_memory_stats(p, &pending);
@@ -2749,8 +2694,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         uint64_t upload_gen = p->current_gen;
         pl_gpu_flush(gpu);
         REQUIRE(metal_wait_gen(p, upload_gen, UINT64_MAX));
-        // Automatic wait-time trim must already have bounded the pool here;
-        // inspect before any extra explicit trim can mask it.
+        // Automatic wait-time trim must bound the pool before explicit trim.
         struct mtl_upload_memory_stats trimmed;
         mtl_upload_memory_stats(p, &trimmed);
         REQUIRE(trimmed.stage_bytes < SIZE);
@@ -2763,7 +2707,6 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         REQUIRE(trimmed_again.stage_bytes == trimmed.stage_bytes);
         REQUIRE(trimmed_again.stage_bufs == trimmed.stage_bufs);
 
-        // The upload itself must still have produced the right texture data.
         pl_tex crop = pl_tex_create(gpu, pl_tex_params(
             .w = 4, .h = 4, .format = rgba8,
             .blit_dst = true, .host_readable = true,
@@ -2790,7 +2733,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         printf("metal: large staging upload trimmed ok\n");
     }
 
-    // ---------------- streaming rings retain small slots, trim excess ------
+    // Streaming rings retain small slots and trim excess.
     {
         pl_tex target = pl_tex_create(gpu, pl_tex_params(
             .w = 4, .h = 4, .format = rgba8, .blit_dst = true,
@@ -2829,8 +2772,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         REQUIRE(retained.stream_bytes <=
                 2 * (size_t) MTL_STREAM_BASE_SLOTS * MTL_STREAM_KEEP_SMALL);
 
-        // Next small generation must reuse the exact retained MTLBuffer/cap.
-        // Select b1's slot explicitly in case other small slots remain warm.
+        // Next small generation must reuse the exact retained slot/capacity.
         unsigned b1_slot = 0;
         bool found_b1 = false;
         for (size_t i = 0; i < p->vbuf.num_slots; i++) {
@@ -2861,8 +2803,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         mtl_upload_memory_stats(p, &retained2);
         REQUIRE(retained2.stream_bytes == retained.stream_bytes);
 
-        // Force the ring past its baseline and above the stream byte budget
-        // in one uncommitted generation; non-idle trim must preserve it.
+        // Non-idle trim preserves an over-budget uncommitted ring.
         enum { PENDING_CHUNKS = 17, PENDING_CHUNK = 1024 * 1024 };
         uint8_t *pchunk = pl_alloc(NULL, PENDING_CHUNK);
         REQUIRE(pchunk);
@@ -2919,8 +2860,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         REQUIRE(after_big.stream_bytes <=
                 2 * (size_t) MTL_STREAM_BASE_SLOTS * MTL_STREAM_KEEP_SMALL);
 
-        // Streaming data above MTL_STREAM_POOL_BUDGET is trimmed as soon as
-        // its generation completes, without waiting for an idle finish.
+        // Streaming data above budget is trimmed on generation completion.
         enum { STREAM_HUGE = MTL_STREAM_POOL_BUDGET + (512 * 1024) };
         uint8_t *huge = pl_alloc(NULL, STREAM_HUGE);
         REQUIRE(huge);
@@ -2941,11 +2881,8 @@ static void metal_upload_trim_tests(pl_gpu gpu)
         pl_gpu_finish(gpu);
         pl_free(huge);
 
-        // Two generations in flight, with live stream bytes above the budget:
-        // gen A creates two slots (total <= budget so flush trim keeps them);
-        // gen B reuses/grows one slot, leaving the other gen A slot plus the
-        // larger gen B slot, exceeding MTL_STREAM_POOL_BUDGET. Active trim
-        // must preserve current and completed-under-budget slots.
+        // Two live generations above budget: gen A owns two slots, gen B
+        // grows one; active trim keeps current/under-budget slots.
         enum { GEN_A_CHUNK = 8 * 1024 * 1024,
                GEN_B_CHUNK = 9 * 1024 * 1024 };
         uint8_t *gen_data = pl_alloc(NULL, GEN_B_CHUNK);
@@ -2978,8 +2915,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
                 2 * (size_t) MTL_STREAM_BASE_SLOTS * MTL_STREAM_KEEP_SMALL);
         pl_free(gen_data);
 
-        // A real render pass drawing from inline vertex data must work after
-        // the streaming ring has been trimmed back to its baseline.
+        // Render pass works after the streaming ring trims to baseline.
         pl_gpu_finish(gpu);
         enum { DW = 8, DH = 8 };
         pl_tex draw_target = pl_tex_create(gpu, pl_tex_params(
@@ -3009,7 +2945,7 @@ static void metal_upload_trim_tests(pl_gpu gpu)
             REQUIRE(abs((int) px[2] - 191) <= 2);
             REQUIRE(px[3] == 255);
         }
-        // Indexed draw also consumes the trimmed index ring.
+        // Indexed draw consumes the trimmed index ring.
         pl_tex_clear(gpu, draw_target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
         static const uint16_t indices[3] = { 0, 1, 2 };
         pl_pass_run(gpu, pl_pass_run_params(
@@ -3065,8 +3001,7 @@ static void metal_upload_trim_completion_test(pl_log log)
     pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
     REQUIRE(rgba8);
 
-    // A completed over-budget staging buffer must be released while a live
-    // current-generation staging buffer is retained.
+    // Trim releases completed over-budget staging, retaining current.
     {
         enum { OLD_W = 512, OLD_H = 512,
                NEW_W = 1024, NEW_H = 512 };
@@ -3099,8 +3034,7 @@ static void metal_upload_trim_completion_test(pl_log log)
         REQUIRE([ev waitUntilSignaledValue:old_gen timeoutMS:5000]);
         REQUIRE(p->stage_noncurrent_count == p->stage_live_count);
 
-        // Temporarily treat the old slot as current so allocating the new
-        // slot does not trim it before both coexist.
+        // Temporarily mark old slot current so both slots coexist.
         p->stage_bufs[0].last_gen = p->current_gen;
         p->stage_noncurrent_count = 0;
         p->stage_noop_valid = false;
@@ -3122,8 +3056,7 @@ static void metal_upload_trim_completion_test(pl_log log)
         REQUIRE(cur_slot->last_gen == p->current_gen);
         void *cur_ptr = cur_slot->buf;
         size_t cur_cap = cur_slot->capacity;
-        // Restore old slot as completed non-current: both over-budget old and
-        // live current now exist together.
+        // Restore old slot as non-current; over-budget old and current coexist.
         old_slot->last_gen = old_gen;
         size_t noncur = 0;
         for (size_t i = 0; i < p->num_stage_bufs; i++) {
@@ -3167,8 +3100,7 @@ static void metal_upload_trim_completion_test(pl_log log)
         pl_free(new_src);
     }
 
-    // Same guard for stream rings: a completed over-budget slot is released
-    // while a live current-generation slot survives.
+    // Stream ring trim drops completed over-budget slot, keeps current.
     {
         pl_tex target = pl_tex_create(gpu, pl_tex_params(
             .w = 4, .h = 4, .format = rgba8, .blit_dst = true,
@@ -3200,8 +3132,7 @@ static void metal_upload_trim_completion_test(pl_log log)
                 old_slot = &p->ibuf.slots[i];
         }
         REQUIRE(old_slot);
-        // Temporarily mark old slot current so the new upload allocates a
-        // second distinct slot instead of reusing the old buffer.
+        // Mark old slot current so upload allocates a second slot.
         old_slot->last_gen = p->current_gen;
         size_t cur_off = 0;
         REQUIRE(mtl_stream_upload(gpu, &p->ibuf, cur_src, CUR_SIZE,
@@ -3218,7 +3149,7 @@ static void metal_upload_trim_completion_test(pl_log log)
         void *cur_ptr = cur_slot->buf;
         size_t cur_size = cur_slot->size;
         old_slot->last_gen = old_gen;
-        // Encode pending work so finish advances past the current slot's gen.
+        // Encode work so finish advances past current slot's generation.
         pl_tex_clear(gpu, target, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
 
         mtl_upload_memory_trim(p, false);
@@ -3292,8 +3223,7 @@ static void metal_callback_tests(pl_gpu gpu)
     )));
     REQUIRE(ctx.count == 0); // buffer-source callbacks are deferred
 
-    // Destroy the source buffer immediately while the upload is still pending;
-    // Metal must retain the MTLBuffer until the blit completes.
+    // Destroy source buffer while upload is pending; Metal must retain it.
     pl_buf_destroy(gpu, &buf);
     pl_gpu_flush(gpu);
     REQUIRE(ctx.count == 0);
@@ -3310,7 +3240,6 @@ static void metal_callback_tests(pl_gpu gpu)
     pl_gpu_finish(gpu);
     REQUIRE(ctx.count == 1);
 
-    // Buffer reuse after callback completes produces correct results.
     buf = pl_buf_create(gpu, pl_buf_params(
         .size = sizeof(src),
         .host_writable = true, .host_readable = true,
@@ -3333,8 +3262,7 @@ static void metal_callback_tests(pl_gpu gpu)
     REQUIRE(ctx2.count == 1);
     pl_buf_destroy(gpu, &buf);
 
-    // Rapid create/upload/destroy (some mid-batch, some committed in flight)
-    // stresses command-buffer resource retention and callback lifetimes.
+    // Rapid create/upload/destroy stresses retention and callback lifetimes.
     struct metal_cb_ctx many = { 0 };
     enum { ITERS = 16 };
     for (int i = 0; i < ITERS; i++) {
@@ -3377,9 +3305,8 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         fresh[i] = (uint8_t) (255 - i * 5);
     }
 
-    // Writing a buffer that is still used by pending GPU work must not block:
-    // the write is queued after the pending upload, so the texture sees the
-    // old bytes while the buffer subsequently reads back the new bytes.
+    // Writing a busy buffer queues behind pending work: the upload sees
+    // old bytes while the buffer later reads back new bytes.
     {
         pl_tex tex = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = H, .format = rgba8,
@@ -3413,8 +3340,8 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: non-blocking buffer write ordering ok\n");
     }
 
-    // Odd-sized buffer writes on busy shared buffers fall back to a blocking
-    // direct copy (Metal blits require 4-byte-multiple sizes).
+    // Odd-sized busy writes fall back to a blocking direct copy
+    // (Metal blits require 4-byte-multiple sizes).
     {
         pl_buf buf = pl_buf_create(gpu, pl_buf_params(
             .size = SIZE, .host_writable = true, .host_readable = true,
@@ -3447,8 +3374,7 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: busy odd-size buffer writes ok\n");
     }
 
-    // Host-mapped buffers must always block for prior GPU use and update the
-    // exposed `buf->data` mapping before returning.
+    // Busy host-mapped writes block and update buf->data in place.
     {
         pl_buf mapped = pl_buf_create(gpu, pl_buf_params(
             .size = SIZE, .host_mapped = true, .host_writable = true,
@@ -3474,7 +3400,7 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: host-mapped busy write immediate + blocking ok\n");
     }
 
-    // Non-4-byte-aligned buffer copies fall back safely via shared memory.
+    // Unaligned buffer copies fall back via shared memory.
     {
         pl_buf src = pl_buf_create(gpu, pl_buf_params(
             .size = SIZE, .host_writable = true, .host_readable = true,
@@ -3501,7 +3427,7 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: unaligned buffer copies ok\n");
     }
 
-    // Unaligned copy with both buffers busy in the current pending generation.
+    // Unaligned copy with both buffers busy in current generation.
     {
         enum { BS = 64 };
         pl_buf src = pl_buf_create(gpu, pl_buf_params(
@@ -3544,8 +3470,7 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: unaligned copy with busy current-gen buffers ok\n");
     }
 
-    // Unaligned copy while both buffers are busy in a prior committed but
-    // still in-flight generation.
+    // Same copy with both buffers busy in a prior in-flight generation.
     {
         enum { BS = 16 * 1024 * 1024 };
         pl_buf src = pl_buf_create(gpu, pl_buf_params(
@@ -3586,7 +3511,7 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: unaligned copy with busy prior-gen buffers ok\n");
     }
 
-    // copy/clear/blit/upload and async buffer downloads never block the CPU.
+    // CPU-side copy/clear/blit/upload and async downloads do not block.
     {
         pl_tex src = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = H, .format = rgba8,
@@ -3643,9 +3568,8 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
                "async download ok\n");
     }
 
-    // Cross-generation in-flight write: flush commits work touching the
-    // buffer, then writing it again must queue without waiting for that
-    // previous command buffer.
+    // Cross-generation write: after flush, a second write queues behind
+    // the in-flight command buffer without blocking.
     {
         enum { BW = 2048, BH = 2048, BSIZE = BW * BH * 4 };
         uint8_t *big = malloc(BSIZE);
@@ -3696,7 +3620,7 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: cross-generation in-flight buffer write ok\n");
     }
 
-    // Pointer downloads with a callback are asynchronous and keep timers.
+    // Async pointer downloads keep timers alive.
     {
         pl_tex tex = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = H, .format = rgba8,
@@ -3728,8 +3652,7 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: async pointer download callback + timer ok\n");
     }
 
-    // Async pointer download of a 2D sub-rectangle with padded pitch, with the
-    // source texture destroyed before completion and a timer attached.
+    // Async 2D subrect download with source destroyed before completion.
     {
         enum { SW = 8, SH = 8, X0 = 2, Y0 = 3, RW = 4, RH = 3 };
         enum { RP = RW * 4 + 8, PAD = 16 };
@@ -3792,7 +3715,6 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: async pointer subrect/padded download + destroy ok\n");
     }
 
-    // Async pointer download of a 3D texture with padded row/depth pitches.
     {
         enum { DW = 4, DH = 3, DD = 2, RP = DW * 4 + 8, DP = RP * 5 };
         uint8_t src[DW * DH * DD * 4];
@@ -3847,8 +3769,7 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: async pointer 3D/padded download ok\n");
     }
 
-    // Synchronous pointer download only waits for this texture, not unrelated
-    // pending GPU work with a newer generation.
+    // Sync pointer download ignores unrelated newer pending work.
     {
         pl_tex tex = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = H, .format = rgba8,
@@ -3880,8 +3801,7 @@ static void metal_nonblocking_wait_tests(pl_gpu gpu)
         printf("metal: sync download ignores unrelated pending work ok\n");
     }
 
-    // Destroying resources with pending GPU work does not block, and Metal
-    // retains the destroyed source buffer until its queued upload completes.
+    // Destroying busy resources does not block; Metal retains them.
     {
         pl_tex tex = pl_tex_create(gpu, pl_tex_params(
             .w = W, .h = H, .format = rgba8,
@@ -3949,8 +3869,7 @@ static void metal_cmd_buffer_fail_case(pl_log log, bool prior_gen,
     REQUIRE(tex && buf);
 
     if (prior_gen) {
-        // Complete one successful commit first so the failure happens at
-        // generation > 1.
+        // Commit one success first so failure occurs at gen > 1.
         pl_tex_clear(gpu, tex, (float[4]) { 0.0f, 0.0f, 0.0f, 1.0f });
         pl_gpu_flush(gpu);
         REQUIRE(!pl_gpu_is_failed(gpu));
@@ -3975,8 +3894,7 @@ static void metal_cmd_buffer_fail_case(pl_log log, bool prior_gen,
         )));
     }
 
-    // Queue an async pointer download in the same committed generation so
-    // its deferred callback validates GPU data after the detached wait.
+    // Async download in same gen validates data after detached wait.
     uint8_t out[4] = { 0 };
     REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
         .tex = tex, .ptr = out,
@@ -3998,7 +3916,7 @@ static void metal_cmd_buffer_fail_case(pl_log log, bool prior_gen,
     bool need_wait = ev.signaledValue < gen;
     REQUIRE(metal_resource_busy(p, gen));
 
-    // A write must not touch the busy buffer while the failed state remains.
+    // Failed state: host write must not touch the busy buffer.
     static const uint8_t patch[4] = { 0xAA, 0xBB, 0xCC, 0xDD };
     pl_buf_write(gpu, buf, 0, patch, sizeof(patch));
 
@@ -4019,8 +3937,7 @@ static void metal_cmd_buffer_fail_case(pl_log log, bool prior_gen,
         pl_tex_destroy(gpu, &tex);
         pl_metal_destroy(&m);
     } else {
-        // Destroy must itself wait for the detached committed generation
-        // before force-draining callbacks.
+        // Destroy waits for detached committed generation, then callbacks.
         pl_timer_destroy(gpu, &timer);
         pl_buf_destroy(gpu, &buf);
         pl_tex_destroy(gpu, &tex);
@@ -4077,8 +3994,7 @@ static void metal_callback_destroy_test(pl_log log)
     pl_tex_destroy(gpu, &tex);
     pl_buf_destroy(gpu, &buf);
 
-    // Destroy with the callback still in flight: destroy must wait for the
-    // committed work and drain the callback exactly once.
+    // Destroy with in-flight callback waits and drains exactly once.
     pl_metal_destroy(&m);
     REQUIRE(ctx.count == 1);
 
@@ -4103,19 +4019,16 @@ static void metal_present_feedback_seam_tests(void)
     uint64_t s3 = mtl_present_feedback_record_swap(fb);
     REQUIRE(s1 == 1 && s2 == 2 && s3 == 3);
 
-    // Zero/non-positive presentedTime (skipped/never presented) is ignored.
     mtl_present_feedback_publish(fb, s1, 0.0);
     mtl_present_feedback_publish(fb, s1, -0.5);
     REQUIRE(!mtl_present_feedback_query_at(fb, &info, 10.0));
 
-    // First valid presentation; age uses an explicit deterministic clock.
     mtl_present_feedback_publish(fb, s1, 2.0);
     REQUIRE(mtl_present_feedback_query_at(fb, &info, 3.5));
     REQUIRE(info.swaps == 3);
     REQUIRE(info.presented_swap == 1);
     REQUIRE(info.presented_age_ns == 1500000000LL);
 
-    // Newest presentation advances; out-of-order older callbacks are ignored.
     mtl_present_feedback_publish(fb, s3, 4.25);
     REQUIRE(mtl_present_feedback_query_at(fb, &info, 5.0));
     REQUIRE(info.presented_swap == 3);
@@ -4126,7 +4039,6 @@ static void metal_present_feedback_seam_tests(void)
     REQUIRE(info.presented_swap == 3);
     REQUIRE(info.presented_age_ns == 750000000LL);
 
-    // A zero timestamp for a newer swap must not advance feedback.
     uint64_t s4 = mtl_present_feedback_record_swap(fb);
     REQUIRE(s4 == 4);
     mtl_present_feedback_publish(fb, s4, 0.0);
@@ -4135,12 +4047,10 @@ static void metal_present_feedback_seam_tests(void)
     REQUIRE(info.presented_swap == 3);
     REQUIRE(info.presented_age_ns == 750000000LL);
 
-    // Querying before presented_time clamps age to >= 0.
     REQUIRE(mtl_present_feedback_query_at(fb, &info, 4.0));
     REQUIRE(info.presented_age_ns == 0);
 
-    // Handler block lifetime: a handler discarded without ever running must
-    // release the feedback reference it retained (no persistent leak).
+    // Discarded handler must release its feedback reference.
     struct mtl_present_feedback *fb_discard = mtl_present_feedback_create();
     REQUIRE(fb_discard);
     REQUIRE(mtl_present_feedback_refcount(fb_discard) == 1);
@@ -4150,7 +4060,6 @@ static void metal_present_feedback_seam_tests(void)
     REQUIRE(mtl_present_feedback_refcount(fb_discard) == 1);
     REQUIRE(!mtl_present_feedback_query_at(fb_discard, &info, 1.0));
 
-    // A handler running once publishes and releases its reference once.
     uint64_t run_seq = mtl_present_feedback_record_swap(fb_discard);
     REQUIRE(run_seq == 2);
     mtl_present_feedback_test_run_handler(fb_discard, run_seq, 12.5);
@@ -4161,19 +4070,17 @@ static void metal_present_feedback_seam_tests(void)
     REQUIRE(info.presented_age_ns == 500000000LL);
     mtl_present_feedback_release(fb_discard);
 
-    // Lifetime: owner (swapchain) releases while a handler retains state.
+    // Owner release leaves a retained handler alive.
     mtl_present_feedback_retain(fb);
     REQUIRE(mtl_present_feedback_refcount(fb) == 2);
     mtl_present_feedback_release(fb); // simulate swapchain destroy
     REQUIRE(mtl_present_feedback_refcount(fb) == 1);
 
-    // Pending handler still runs safely after the owner is gone.
     mtl_present_feedback_publish(fb, s4, 10.0);
     REQUIRE(mtl_present_feedback_query_at(fb, &info, 10.25));
     REQUIRE(info.presented_swap == 4);
     REQUIRE(info.presented_age_ns == 250000000LL);
 
-    // Final handler release frees the state.
     mtl_present_feedback_release(fb);
     printf("metal: presentation feedback seam ok\n");
 }
@@ -4187,7 +4094,6 @@ static void metal_present_feedback_swapchain_tests(pl_metal metal)
         pl_metal_swapchain_params(.layer = (__bridge void *) layer);
     REQUIRE(defaults->present_feedback == false);
 
-    // Default/disabled: graceful false with zeroed output.
     pl_swapchain sw = pl_metal_create_swapchain(metal, defaults);
     REQUIRE(sw);
     struct pl_swapchain_present_info info = {
@@ -4200,7 +4106,6 @@ static void metal_present_feedback_swapchain_tests(pl_metal metal)
     REQUIRE(pl_metal_swapchain_test_feedback(sw) == NULL);
     pl_swapchain_destroy(&sw);
 
-    // Opt-in enabled headlessly (may never vend a drawable).
     sw = pl_metal_create_swapchain(metal, pl_metal_swapchain_params(
         .layer = (__bridge void *) layer,
         .present_feedback = true));
@@ -4216,7 +4121,7 @@ static void metal_present_feedback_swapchain_tests(pl_metal metal)
     REQUIRE(info.swaps == 0 && info.presented_swap == 0 &&
             info.presented_age_ns == 0);
 
-    // Synthetic presentation drives the real public query path.
+    // Synthetic presentation drives the public query path.
     uint64_t seq1 = mtl_present_feedback_record_swap(fb);
     REQUIRE(seq1 == 1);
     REQUIRE(!pl_swapchain_get_present_info(sw, &info));
@@ -4226,7 +4131,6 @@ static void metal_present_feedback_swapchain_tests(pl_metal metal)
     REQUIRE(info.presented_swap == 1);
     REQUIRE(info.presented_age_ns >= 0);
 
-    // A newer swap with presentedTime == 0 is ignored by the public query.
     uint64_t seq2 = mtl_present_feedback_record_swap(fb);
     REQUIRE(seq2 == 2);
     mtl_present_feedback_publish(fb, seq2, 0.0);
@@ -4234,12 +4138,11 @@ static void metal_present_feedback_swapchain_tests(pl_metal metal)
     REQUIRE(info.swaps == 2);
     REQUIRE(info.presented_swap == 1);
 
-    // Simulate a presented handler still pending across swapchain destroy.
+    // Pending presented handler outlives swapchain destroy.
     mtl_present_feedback_retain(fb);
     pl_swapchain_destroy(&sw);
     REQUIRE(mtl_present_feedback_refcount(fb) == 1);
 
-    // Handler later publishes only into standalone feedback state.
     mtl_present_feedback_publish(fb, seq2, 50.0);
     REQUIRE(mtl_present_feedback_query_at(fb, &info, 50.5));
     REQUIRE(info.swaps == 2);
@@ -4247,8 +4150,7 @@ static void metal_present_feedback_swapchain_tests(pl_metal metal)
     REQUIRE(info.presented_age_ns == 500000000LL);
     mtl_present_feedback_release(fb);
 
-    // Exercise the real frame path if a headless drawable is available; any
-    // pending presented handler must survive destroy safely.
+    // Real frame path with pending handler survives destroy.
     sw = pl_metal_create_swapchain(metal, pl_metal_swapchain_params(
         .layer = (__bridge void *) layer,
         .present_feedback = true));
@@ -4338,7 +4240,7 @@ static struct mtl_sw_choose_params display_choose_defaults(void)
 
 static void metal_display_caps_tests(void)
 {
-    // Reset detection matches the historical NULL/{0} hint semantics.
+    // Reset detection matches NULL/{0} hint semantics.
     REQUIRE(mtl_sw_hint_is_reset(NULL));
     struct pl_color_space zero = {0};
     REQUIRE(mtl_sw_hint_is_reset(&zero));
@@ -4348,7 +4250,6 @@ static void metal_display_caps_tests(void)
 
     struct mtl_sw_choose_result r;
 
-    // Headless/no display: unknown capabilities fall back to SDR sRGB.
     struct mtl_sw_choose_params params = display_choose_defaults();
     mtl_sw_choose_config(&params, &r);
     REQUIRE(r.pixel_format == MTLPixelFormatBGR10A2Unorm);
@@ -4357,8 +4258,7 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_709);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
 
-    // Incomplete probe (HDR unknown) must never auto-apply, even if wide-color
-    // is known; this matches an off-main-thread probe on an HDR display.
+    // Incomplete probe (HDR unknown) must not auto-apply even if wide.
     params.display_info = (struct pl_metal_display_info) {
         .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
         .hdr = PL_METAL_DISPLAY_SUPPORT_UNKNOWN,
@@ -4369,7 +4269,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_709);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
 
-    // Incomplete probe (wide unknown) also stays on safe SDR sRGB default.
     params.display_info = (struct pl_metal_display_info) {
         .wide_color = PL_METAL_DISPLAY_SUPPORT_UNKNOWN,
         .hdr = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
@@ -4379,7 +4278,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(!r.edr);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
 
-    // Wide-color display: automatic default uses Display P3 SDR.
     params.display_info = (struct pl_metal_display_info) {
         .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
         .hdr = PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED,
@@ -4391,7 +4289,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_DISPLAY_P3);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
 
-    // HDR/EDR-capable display: automatic default uses HDR10 PQ.
     params.display_info = (struct pl_metal_display_info) {
         .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
         .hdr = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
@@ -4403,7 +4300,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_2020);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_PQ);
 
-    // Same HDR display with alpha requested selects RGBA16Float + EDR.
     params.alpha_bits = 8;
     mtl_sw_choose_config(&params, &r);
     REQUIRE(r.pixel_format == MTLPixelFormatRGBA16Float);
@@ -4412,7 +4308,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_PQ);
     params.alpha_bits = 0;
 
-    // HDR display but no layer EDR support: fall back to wide-color SDR.
     params.layer_supports_edr = false;
     mtl_sw_choose_config(&params, &r);
     REQUIRE(!r.edr);
@@ -4420,7 +4315,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_DISPLAY_P3);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
 
-    // HDR-only display with no layer EDR support: SDR sRGB.
     params.display_info.wide_color = PL_METAL_DISPLAY_SUPPORT_UNSUPPORTED;
     mtl_sw_choose_config(&params, &r);
     REQUIRE(!r.edr);
@@ -4428,7 +4322,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_709);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
 
-    // Explicit SDR hint is authoritative even on an HDR/wide-color display.
     params = display_choose_defaults();
     params.display_info = (struct pl_metal_display_info) {
         .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
@@ -4443,7 +4336,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_BT_709);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
 
-    // Explicit SDR Display P3 hint stays SDR Display P3 on HDR display.
     struct pl_color_space p3_sdr = {
         .primaries = PL_COLOR_PRIM_DISPLAY_P3,
         .transfer = PL_COLOR_TRC_SRGB,
@@ -4455,7 +4347,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.primaries == PL_COLOR_PRIM_DISPLAY_P3);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
 
-    // Explicit HDR hint is authoritative on an unknown/SDR-only display.
     params = display_choose_defaults();
     params.allow_display_fallback = false;
     params.hint = &pl_color_space_hdr10;
@@ -4475,7 +4366,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.hdr.max_luma > 0);
     REQUIRE(r.color_space.hdr.max_cll > 0);
 
-    // Explicit HDR hint on wide-color-only display still selects HDR.
     params = display_choose_defaults();
     params.display_info = (struct pl_metal_display_info) {
         .wide_color = PL_METAL_DISPLAY_SUPPORT_SUPPORTED,
@@ -4488,7 +4378,7 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.edr);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_PQ);
 
-    // Explicit HDR without layer EDR support falls back to SDR (with flag).
+    // Explicit HDR without layer EDR falls back to SDR (flagged).
     params.layer_supports_edr = false;
     mtl_sw_choose_config(&params, &r);
     REQUIRE(!r.edr);
@@ -4496,7 +4386,7 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.cs_name == kCGColorSpaceSRGB);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_SRGB);
 
-    // Unsupported HDR primaries fall back to the extended linear container.
+    // Unsupported HDR primaries use extended linear fallback.
     struct pl_color_space odd_hdr = {
         .primaries = PL_COLOR_PRIM_ADOBE,
         .transfer = PL_COLOR_TRC_PQ,
@@ -4514,7 +4404,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_LINEAR);
     REQUIRE(r.color_space.hdr.max_luma == 10000);
 
-    // Explicit HLG keeps the HLG colorspace and EDR.
     params = display_choose_defaults();
     params.allow_display_fallback = false;
     params.hint = &pl_color_space_bt2020_hlg;
@@ -4523,7 +4412,6 @@ static void metal_display_caps_tests(void)
     REQUIRE(r.edr);
     REQUIRE(r.color_space.transfer == PL_COLOR_TRC_HLG);
 
-    // Display probe handles missing/invalid displays and NULL output.
     struct pl_metal_display_info info;
     memset(&info, 0xAA, sizeof(info));
     REQUIRE(!pl_metal_probe_display(0xFFFFFFFFu, &info));
@@ -4531,22 +4419,20 @@ static void metal_display_caps_tests(void)
     REQUIRE(info.hdr == PL_METAL_DISPLAY_SUPPORT_UNKNOWN);
     REQUIRE(!pl_metal_probe_display(0, NULL));
 
-    // Main display probe may legitimately be unavailable on headless hosts.
     struct pl_metal_display_info main_info;
     const bool have_main = pl_metal_probe_display(0, &main_info);
     printf("metal: main display probe: %s (wide=%d hdr=%d)\n",
            have_main ? "found" : "none",
            (int) main_info.wide_color, (int) main_info.hdr);
 
-    // Off-main-thread probe must not claim HDR is known/unsupported.
+    // Off-main-thread probe must not claim known HDR support.
     struct probe_thread_ctx tctx = {0};
     pthread_t thread;
     REQUIRE(pthread_create(&thread, NULL, probe_thread_fn, &tctx) == 0);
     REQUIRE(pthread_join(thread, NULL) == 0);
     REQUIRE(!tctx.ok || tctx.info.hdr == PL_METAL_DISPLAY_SUPPORT_UNKNOWN);
     if (tctx.ok) {
-        // If the probe saw wide-color but HDR is unknown (incomplete), config
-        // fallback must ignore it and keep safe SDR sRGB.
+        // Incomplete off-main-thread probe keeps safe SDR fallback.
         struct mtl_sw_choose_params tparams = display_choose_defaults();
         tparams.display_info = tctx.info;
         mtl_sw_choose_config(&tparams, &r);
@@ -4575,21 +4461,19 @@ static void metal_swapchain_display_tests(pl_metal metal)
             .display_info = &caps));
     REQUIRE(sw);
 
-    // Complete supplied capabilities -> automatic default HDR10 PQ + EDR.
     REQUIRE(layer.pixelFormat == MTLPixelFormatBGR10A2Unorm);
     require_layer_colorspace(layer, kCGColorSpaceITUR_2100_PQ);
     REQUIRE(layer.wantsExtendedDynamicRangeContent);
     REQUIRE(layer.EDRMetadata == nil);
 
-    // Explicit SDR sRGB hint is authoritative.
     pl_swapchain_colorspace_hint(sw, &pl_color_space_srgb);
     REQUIRE(layer.pixelFormat == MTLPixelFormatBGR10A2Unorm);
     require_layer_colorspace(layer, kCGColorSpaceSRGB);
     REQUIRE(!layer.wantsExtendedDynamicRangeContent);
     REQUIRE(layer.EDRMetadata == nil);
 
-    // Public NULL reset must restore display-derived fallback even though the
-    // previous explicit hint normalized to the same sRGB color space.
+    // NULL reset restores display fallback even if the prior hint
+    // normalized to the same sRGB color space.
     NSUInteger colorspace_sets_before_reset = layer->colorspace_sets;
     pl_swapchain_colorspace_hint(sw, NULL);
     REQUIRE(layer.pixelFormat == MTLPixelFormatBGR10A2Unorm);
@@ -4598,14 +4482,12 @@ static void metal_swapchain_display_tests(pl_metal metal)
     REQUIRE(layer.EDRMetadata == nil);
     REQUIRE(layer->colorspace_sets > colorspace_sets_before_reset);
 
-    // Repeated reset is a dedup no-op.
     NSUInteger colorspace_sets_after_reset = layer->colorspace_sets;
     NSUInteger metadata_sets_after_reset = layer->edr_metadata_sets;
     pl_swapchain_colorspace_hint(sw, NULL);
     REQUIRE(layer->colorspace_sets == colorspace_sets_after_reset);
     REQUIRE(layer->edr_metadata_sets == metadata_sets_after_reset);
 
-    // Frame color space reports the fallback if a drawable is available.
     struct pl_swapchain_frame frame;
     if (pl_swapchain_start_frame(sw, &frame)) {
         REQUIRE(frame.fbo);
@@ -4617,8 +4499,7 @@ static void metal_swapchain_display_tests(pl_metal metal)
         printf("metal: no drawable for swapchain display fallback frame check\n");
     }
 
-    // Metadata-only HDR change (same format/color space/EDR as auto HDR) must
-    // still reapply layer config and set CAEDRMetadata.
+    // Metadata-only HDR change must still set CAEDRMetadata.
     struct pl_color_space hdr_meta = pl_color_space_hdr10;
     hdr_meta.hdr = pl_hdr_metadata_hdr10;
     NSUInteger metadata_sets_before = layer->edr_metadata_sets;
@@ -4629,7 +4510,7 @@ static void metal_swapchain_display_tests(pl_metal metal)
     REQUIRE(layer.EDRMetadata != nil);
     REQUIRE(layer->edr_metadata_sets > metadata_sets_before);
 
-    // Reset back to empty-metadata auto HDR must clear EDRMetadata too.
+    // Reset to auto HDR must clear EDRMetadata.
     NSUInteger metadata_sets_before_reset = layer->edr_metadata_sets;
     pl_swapchain_colorspace_hint(sw, NULL);
     REQUIRE(layer.EDRMetadata == nil);
@@ -4705,8 +4586,6 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
     REQUIRE(texA.retainCount == 1);
     REQUIRE(texB.retainCount == 1);
 
-    // Hit/reuse, mismatch rejection, clear while acquired, and wrapper
-    // lifetime under the MTL_TEX import's retain.
     pl_metal_tex_cache cache = pl_metal_tex_cache_create(metal,
         pl_metal_tex_cache_params(.max_entries = 2));
     REQUIRE(cache);
@@ -4738,14 +4617,12 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
     pl_metal_tex_cache_release(cache, a1);
     REQUIRE(texA.retainCount == 2); // cache still owns the wrapper
 
-    // Extra release is rejected without damaging the cached wrapper.
     pl_metal_tex_cache_release(cache, a1);
     pl_metal_tex_cache_release(cache, a1);
     REQUIRE(texA.retainCount == 2);
     pl_tex a_again = pl_metal_tex_cache_get(cache, (__bridge void *) texA,
                                             rgba8, 4, 4);
     REQUIRE(a_again == a1);
-    // Wrong cache or NULL for a live cache is rejected without dropping refs.
     pl_metal_tex_cache wrong = pl_metal_tex_cache_create(metal, NULL);
     REQUIRE(wrong);
     pl_metal_tex_cache_release(wrong, a_again);
@@ -4754,15 +4631,13 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
     pl_metal_tex_cache_release(cache, a_again);
     pl_metal_tex_cache_destroy(&wrong);
 
-    // Foreign release must be ignored and must not touch the foreign texture.
     pl_tex foreign = pl_tex_create(gpu, pl_tex_params(
         .w = 2, .h = 2, .format = rgba8, .sampleable = true));
     REQUIRE(foreign);
     pl_metal_tex_cache_release(cache, foreign);
     REQUIRE(foreign != NULL);
     pl_tex_destroy(gpu, &foreign);
-    // A foreign-backend public wrapper without MTL_TEX import must be rejected
-    // before any backend-private layout is touched.
+    // Foreign-backend wrapper is rejected before private layout access.
     struct pl_tex_t foreign_backend = {
         .params = { .import_handle = PL_HANDLE_HOST_PTR },
     };
@@ -4792,8 +4667,7 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
     pl_metal_tex_cache_destroy(&cache);
     REQUIRE(!cache);
 
-    // pl_tex_destroy() on a cached wrapper detaches it from the cache and
-    // consumes one acquired ref; other acquired refs keep it alive.
+    // pl_tex_destroy() detaches wrapper; other acquired refs keep it alive.
     pl_metal_tex_cache dcache = pl_metal_tex_cache_create(metal,
         pl_metal_tex_cache_params(.max_entries = 2));
     REQUIRE(dcache);
@@ -4819,7 +4693,6 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
     REQUIRE(!d2);
     REQUIRE(texA.retainCount == 1);
 
-    // Destroying a cached wrapper with a single acquired ref frees it.
     pl_tex dsolo = pl_metal_tex_cache_get(dcache, (__bridge void *) texA,
                                           rgba8, 4, 4);
     REQUIRE(dsolo);
@@ -4851,15 +4724,15 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
     REQUIRE(p2 == p);
     pl_metal_tex_cache_release(evict, p2);
 
-    // If all entries are pinned, fall back to LRU detaching (still safe).
+    // If all entries are pinned, fall back to LRU detaching.
     pl_tex m = pl_metal_tex_cache_get(evict, (__bridge void *) texB,
                                       rgba8, 8, 8);
     REQUIRE(m);
     REQUIRE(texC.retainCount == 2); // detached C wrapper still alive via n
     REQUIRE(n->params.w == 4 && n->params.h == 4);
     REQUIRE(texB.retainCount == 2);
-    // Destroy while pinned wrappers exist: owners clear, wrappers survive and
-    // release(NULL, tex) frees them without touching the destroyed cache.
+    // Destroy clears owners; pinned wrappers survive and release(NULL,
+    // tex) frees them without touching the destroyed cache.
     pl_metal_tex_cache_destroy(&evict);
     REQUIRE(!evict);
     REQUIRE(texA.retainCount == 2);
@@ -4872,7 +4745,6 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
     REQUIRE(texA.retainCount == 1);
     REQUIRE(texB.retainCount == 1);
 
-    // Non-2D / mipmapped / array / 3D textures are rejected.
     {
         id<MTLDevice> dev = (__bridge id<MTLDevice>) metal->device;
         pl_metal_tex_cache bad = pl_metal_tex_cache_create(metal,
@@ -4934,7 +4806,7 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         pl_metal_tex_cache_destroy(&bad);
     }
 
-    // CoreVideo CVMetalTextureRef helper pins only while acquired clients exist.
+    // CoreVideo helper pins only while acquired clients exist.
     {
         id<MTLDevice> dev = (__bridge id<MTLDevice>) metal->device;
         const int W = 8, H = 8;
@@ -4963,7 +4835,7 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         CFIndex base = CFGetRetainCount(cvtex);
         CFIndex base2 = CFGetRetainCount(cvtex2);
 
-        // Same CV ref hits share one retain; idle cached entry drops the pin.
+        // Same CV ref hits share one retain; idle entry drops the pin.
         pl_tex cv1 = pl_metal_tex_cache_get_corevideo(cv_store,
             (__bridge void *) cvtex, bgra8, W, H);
         REQUIRE(cv1);
@@ -4977,7 +4849,6 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         pl_metal_tex_cache_release(cv_store, cv1);
         REQUIRE(CFGetRetainCount(cvtex) == base); // idle entry holds MTLTexture only
 
-        // Mixed plain get + get_corevideo on the same cached wrapper.
         pl_tex plain1 = pl_metal_tex_cache_get(cv_store,
             (__bridge void *) mtex, bgra8, W, H);
         REQUIRE(plain1 == cv1);
@@ -4991,7 +4862,6 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         pl_metal_tex_cache_release(cv_store, cvc);
         REQUIRE(CFGetRetainCount(cvtex) == base);
 
-        // Reverse order: CV acquired first, plain client keeps pin alive.
         pl_tex cvd = pl_metal_tex_cache_get_corevideo(cv_store,
             (__bridge void *) cvtex, bgra8, W, H);
         pl_tex plain2 = pl_metal_tex_cache_get(cv_store,
@@ -5003,7 +4873,7 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         pl_metal_tex_cache_release(cv_store, plain2);
         REQUIRE(CFGetRetainCount(cvtex) == base);
 
-        // Mixed distinct CV refs on a hit must not release a pin in use.
+        // Distinct CV refs on a hit keep both pins in use.
         if (mtex2 == mtex) {
             pl_tex m1 = pl_metal_tex_cache_get_corevideo(cv_store,
                 (__bridge void *) cvtex, bgra8, W, H);
@@ -5029,8 +4899,7 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
             printf("metal: distinct CVMetalTextureRef entries ok\n");
         }
 
-        // pl_tex_destroy() on a CV-acquired wrapper releases the pin when the
-        // last acquired reference is consumed.
+        // pl_tex_destroy() releases the CV pin with the last acquired ref.
         pl_tex cvd1 = pl_metal_tex_cache_get_corevideo(cv_store,
             (__bridge void *) cvtex, bgra8, W, H);
         pl_tex cvd2 = pl_metal_tex_cache_get(cv_store,
@@ -5049,7 +4918,7 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         pl_tex_destroy(gpu, &cvd3);
         REQUIRE(CFGetRetainCount(cvtex) == base);
 
-        // Clear detaches while acquired; pin stays until release.
+        // Clear detaches acquired wrapper; pin stays until release.
         pl_tex cv_clear = pl_metal_tex_cache_get_corevideo(cv_store,
             (__bridge void *) cvtex, bgra8, W, H);
         REQUIRE(CFGetRetainCount(cvtex) == base + 1);
@@ -5058,8 +4927,7 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         pl_metal_tex_cache_release(cv_store, cv_clear);
         REQUIRE(CFGetRetainCount(cvtex) == base);
 
-        // Destroy cache while a CV wrapper is pinned; release(NULL, ...) drops
-        // both client ref and CV pin.
+        // Destroying a pinned CV cache: release(NULL, ...) drops the pin.
         pl_tex cv_hold = pl_metal_tex_cache_get_corevideo(cv_store,
             (__bridge void *) cvtex, bgra8, W, H);
         REQUIRE(cv_hold);
@@ -5076,7 +4944,7 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         CVPixelBufferRelease(pbuf);
     }
 
-    // Textures from another MTLDevice are rejected for both entry points.
+    // Cross-device textures are rejected by both entry points.
     {
         NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
         id<MTLDevice> main_dev = (__bridge id<MTLDevice>) metal->device;
@@ -5125,8 +4993,8 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         [devices release];
     }
 
-    // Cache/gpu teardown order: gpu destroy invalidates caches, frees
-    // unpinned entries, and leaves pinned wrappers releasable without gpu.
+    // GPU teardown frees unpinned entries; pinned wrappers remain
+    // releasable without a live gpu.
     {
         pl_metal m2 = pl_metal_create(log, pl_metal_params(
             .device = metal->device));
@@ -5157,8 +5025,7 @@ static void metal_tex_cache_tests(pl_gpu gpu, pl_metal metal, pl_log log)
         REQUIRE(!m2);
         REQUIRE(texG2.retainCount == 1); // unpinned wrapper freed at teardown
         REQUIRE(texG1.retainCount == 2); // pinned wrapper survives to release
-        // cache->gpu is NULL after teardown, so this returns NULL before any
-        // format dereference (use a still-live format from the main gpu).
+        // After teardown cache->gpu is NULL; get returns before format lookup.
         REQUIRE(!pl_metal_tex_cache_get(gcache, (__bridge void *) texG1,
                                         rgba8, 4, 4));
         pl_metal_tex_cache_clear(gcache);
@@ -5349,10 +5216,7 @@ static void metal_error_recovery_tests(pl_log log)
         .timer = timer,
     };
 
-    // Asynchronous recoverable command-buffer failure: a render pass, a
-    // buffer-source upload (with deferred callback), and a buffer copy are
-    // committed together and the injected error is observed by
-    // pl_metal_recover().
+    // Async recoverable error covers pass, upload callback, and copy.
     struct metal_cb_ctx cb = { 0 };
     mtl_test_inject_cb_error(p, 1);
     pl_pass_run(gpu, &rp);
@@ -5367,14 +5231,12 @@ static void metal_error_recovery_tests(pl_log log)
     REQUIRE(pl_metal_recover(m));
     REQUIRE(!pl_gpu_is_failed(gpu));
     pl_gpu_finish(gpu);
-    // The failed command buffer's callback is still run for host-resource
-    // cleanup, and its timer does not publish a bogus sample.
+    // Failed command buffer still runs callback cleanup but no timer sample.
     REQUIRE(cb.count == 1);
     REQUIRE(pl_timer_query(gpu, timer) == 0);
 
-    // Failed work is never reported as successful. Polling returns false
-    // (terminal failure is no longer "in use") for both zero and infinite
-    // timeouts, including after finish guarantees completion.
+    // Failed work is never reported successful; poll returns false for
+    // zero/infinite timeouts, including after finish.
     memset(out, 0, sizeof(out));
     REQUIRE(!pl_tex_download(gpu, pl_tex_transfer_params(
         .tex = tex, .ptr = out)));
@@ -5394,7 +5256,7 @@ static void metal_error_recovery_tests(pl_log log)
     REQUIRE(abs((int) out[1] - 128) <= 2);
     REQUIRE(abs((int) out[2] - 191) <= 2);
     REQUIRE(out[3] == 255);
-    // The stale failed generation remains failed despite the event advance.
+    // Failed generation stays failed despite event advance.
     REQUIRE(!pl_buf_read(gpu, stale, 0, out, sizeof(out)));
     REQUIRE(!pl_buf_poll(gpu, stale, 0));
     // Host overwrite reinitializes a failed-generation buffer.
@@ -5410,8 +5272,7 @@ static void metal_error_recovery_tests(pl_log log)
     REQUIRE(!pl_gpu_is_failed(gpu));
     printf("metal: async command-buffer error recovery ok\n");
 
-    // Synchronous recoverable failure observed by pl_gpu_finish() (which
-    // commits and waits). The next command buffer must work normally.
+    // Sync failure observed by finish; next command buffer works.
     mtl_test_inject_cb_error(p, 1);
     pl_pass_run(gpu, &rp);
     pl_gpu_finish(gpu);
@@ -5433,9 +5294,8 @@ static void metal_error_recovery_tests(pl_log log)
     REQUIRE(!pl_gpu_is_failed(gpu));
     printf("metal: sync command-buffer error recovery ok\n");
 
-    // Event-ordering race: a later successful command buffer advances the
-    // shared event past a failed generation before its handler publishes the
-    // error. The tracked completion state must prevent false completion.
+    // Race: a later success advances the shared event past a failed
+    // generation before its error publishes; must not report completion.
     pl_tex tex_race = pl_tex_create(gpu, pl_tex_params(
         .w = W, .h = H, .format = rgba8,
         .renderable = true, .host_readable = true,
@@ -5462,8 +5322,7 @@ static void metal_error_recovery_tests(pl_log log)
     REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
         .tex = tex_later, .ptr = out)));
     REQUIRE(abs((int) out[0] - 64) <= 2);
-    // Shared event has advanced beyond the failed generation, but its error
-    // is still unpublished: polling must not report completion.
+    // Event advanced but failed generation's error unpublished: not complete.
     REQUIRE(pl_tex_poll(gpu, tex_race, 0));
     REQUIRE(!pl_gpu_is_failed(gpu));
 
@@ -5474,7 +5333,6 @@ static void metal_error_recovery_tests(pl_log log)
     REQUIRE(!pl_tex_poll(gpu, tex_race, UINT64_MAX));
     REQUIRE(!pl_tex_download(gpu, pl_tex_transfer_params(
         .tex = tex_race, .ptr = out)));
-    // Normal work works again after the late error is reconciled.
     pl_pass_run(gpu, &rp_later);
     memset(out, 0, sizeof(out));
     REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
@@ -5485,11 +5343,8 @@ static void metal_error_recovery_tests(pl_log log)
     pl_tex_destroy(gpu, &tex_later);
     printf("metal: late completion-handler error ordering ok\n");
 
-    // Pending-generation discard must not mark resources terminal while an
-    // older committed generation still references them:
-    // gen0 committed error (unpublished), gen1 committed success touching
-    // resources (success publication held), pending gen2 touching the same
-    // resources and discarded when gen0's error is published.
+    // Discarding pending gen2 must not mark resources terminal while
+    // committed gen1 (success held) still references them over failed gen0.
     {
         pl_tex tex_g0 = pl_tex_create(gpu, pl_tex_params(
             .w = 4, .h = 4, .format = rgba8,
@@ -5525,14 +5380,13 @@ static void metal_error_recovery_tests(pl_log log)
         pl_buf_write(gpu, race_src1, 0, data1, sizeof(data1));
         pl_buf_write(gpu, race_src2, 0, data2, sizeof(data2));
 
-        // gen0: committed error, handler records error but publication held.
+        // gen0: committed error, publication held.
         mtl_test_inject_deferred_cb_error(p);
         pl_tex_clear(gpu, tex_g0, (float[4]) { 1.0f, 0.0f, 0.0f, 1.0f });
         pl_gpu_flush(gpu);
         REQUIRE(metal_wait_deferred_error(p));
 
-        // gen1: committed success touching race resources; success
-        // publication held so the completion state stays in-flight.
+        // gen1: committed success touching resources, publication held.
         mtl_test_inject_deferred_cb_success(p);
         pl_buf_copy(gpu, race_buf, 0, race_src1, 0, sizeof(src));
         pl_buf_copy(gpu, race_order, 0, race_src1, 0, sizeof(src));
@@ -5543,14 +5397,14 @@ static void metal_error_recovery_tests(pl_log log)
         uint64_t gen1 = p->last_committed_gen;
         uint64_t gen2 = p->current_gen;
 
-        // Pending gen2 touches the same resources; it is not committed.
+        // pending gen2 touches same resources; recovery discards it.
         pl_buf_copy(gpu, race_buf, 0, race_src2, 0, sizeof(src));
         pl_buf_copy(gpu, race_order, 0, race_src2, 0, sizeof(src));
         pl_tex_clear(gpu, tex_restore,
                      (float[4]) { 0.1f, 0.2f, 0.3f, 1.0f });
 
-        // Publish gen0 error and recover via flush: pending gen2 is dropped,
-        // resources must fall back to committed gen1 (not terminal sentinel).
+        // Publish gen0 error and flush: gen2 is dropped and resources
+        // restore to committed gen1, not terminal sentinel.
         mtl_test_publish_deferred_cb_error(p);
         pl_gpu_flush(gpu);
         REQUIRE(!pl_gpu_is_failed(gpu));
@@ -5566,9 +5420,8 @@ static void metal_error_recovery_tests(pl_log log)
         REQUIRE(pl_buf_poll(gpu, race_order, 0));
         REQUIRE(pl_tex_poll(gpu, tex_restore, 0));
 
-        // pl_buf_write must wait for committed gen1 before overwriting.
-        // All GPU state mutations stay on the render thread; the helper
-        // thread only signals a condvar once the wait hook is entered.
+        // Write must wait for committed gen1; state mutations stay on the
+        // render thread, helper only signals once wait hook is entered.
         uint8_t fresh_data[sizeof(src)];
         for (int i = 0; i < (int) sizeof(fresh_data); i++)
             fresh_data[i] = (uint8_t) (i * 3 + 17);
@@ -5601,8 +5454,7 @@ static void metal_error_recovery_tests(pl_log log)
         pthread_cond_destroy(&gate.cond);
         pthread_mutex_destroy(&gate.lock);
 
-        // race_buf has the new host overwrite; race_order has gen1 data
-        // (pending gen2 data must never appear).
+        // race_buf has new data; race_order has gen1 (never pending gen2).
         memset(out, 0, sizeof(out));
         REQUIRE(pl_buf_read(gpu, race_buf, 0, out, sizeof(out)));
         REQUIRE_MEMEQ(fresh_data, out, sizeof(fresh_data));
@@ -5629,10 +5481,8 @@ static void metal_error_recovery_tests(pl_log log)
         printf("metal: discarded pending gen restores committed generation ok\n");
     }
 
-    // Restore during wait_resource_ex: wait_resource_ex captures pending
-    // generation D, then older error processing during the wait discards D
-    // and restores the resource to committed generation C. The wait must
-    // re-evaluate the restored stamp instead of overwriting it with failure.
+    // Error during wait discards captured pending gen and restores the
+    // committed gen; wait must re-evaluate the restored stamp, not fail it.
     {
         pl_tex tex_g0 = pl_tex_create(gpu, pl_tex_params(
             .w = 4, .h = 4, .format = rgba8,
@@ -5663,13 +5513,13 @@ static void metal_error_recovery_tests(pl_log log)
         pl_buf_write(gpu, ws1, 0, d1, sizeof(d1));
         pl_buf_write(gpu, ws2, 0, d2, sizeof(d2));
 
-        // gen0 committed error (unpublished).
+        // gen0: committed error (unpublished).
         mtl_test_inject_deferred_cb_error(p);
         pl_tex_clear(gpu, tex_g0, (float[4]) { 0.0f, 1.0f, 0.0f, 1.0f });
         pl_gpu_flush(gpu);
         REQUIRE(metal_wait_deferred_error(p));
 
-        // gen1 committed success touching both buffers (publication held).
+        // gen1: committed success on both buffers, publication held.
         mtl_test_inject_deferred_cb_success(p);
         pl_buf_copy(gpu, wb_poll, 0, ws1, 0, sizeof(src));
         pl_buf_copy(gpu, wb_read, 0, ws1, 0, sizeof(src));
@@ -5678,12 +5528,12 @@ static void metal_error_recovery_tests(pl_log log)
         uint64_t gen1 = p->last_committed_gen;
         uint64_t gen2 = p->current_gen;
 
-        // Pending gen2 touches both buffers; recovery will discard it.
+        // pending gen2 touches both buffers; recovery discards it.
         pl_buf_copy(gpu, wb_poll, 0, ws2, 0, sizeof(src));
         pl_buf_copy(gpu, wb_read, 0, ws2, 0, sizeof(src));
 
-        // Poll captures gen2, publishes gen0 error during wait -> pending gen2
-        // discarded and wb_poll restored to gen1 (in use), not terminal fail.
+        // Poll captures gen2; publishing gen0 error during wait discards it
+        // and restores wb_poll to gen1 (in use), not terminal failure.
         struct metal_hook_ctx hctx = { .publish_error = true };
         mtl_test_set_wait_hook(p, metal_publish_hook, &hctx);
         REQUIRE(pl_buf_poll(gpu, wb_poll, 1000000));
@@ -5694,8 +5544,7 @@ static void metal_error_recovery_tests(pl_log log)
         REQUIRE(wbp->last_gen != MTL_FAILED_GEN);
         REQUIRE(wbr->last_gen == gen1);
 
-        // Read on restored gen1 waits for its success publication and returns
-        // gen1 data rather than failing terminal.
+        // Reading restored gen1 waits for publication and returns gen1 data.
         struct metal_hook_ctx rctx = { .publish_success = true };
         mtl_test_set_wait_hook(p, metal_publish_hook, &rctx);
         memset(out, 0, sizeof(out));
@@ -5703,7 +5552,6 @@ static void metal_error_recovery_tests(pl_log log)
         REQUIRE(rctx.called);
         REQUIRE_MEMEQ(d1, out, sizeof(d1));
 
-        // After gen1 completed, wb_poll is no longer in use and reads gen1.
         REQUIRE(!pl_buf_poll(gpu, wb_poll, 0));
         memset(out, 0, sizeof(out));
         REQUIRE(pl_buf_read(gpu, wb_poll, 0, out, sizeof(out)));
@@ -5718,9 +5566,8 @@ static void metal_error_recovery_tests(pl_log log)
         printf("metal: restore during resource wait retries safely ok\n");
     }
 
-    // Late error for an older committed generation must not poison a
-    // resource whose latest committed touch is a newer successful generation
-    // (stale committed_gen cleanup).
+    // Late error for older generation must not poison a resource whose
+    // latest committed touch is a newer success.
     {
         pl_tex tex_g0 = pl_tex_create(gpu, pl_tex_params(
             .w = 4, .h = 4, .format = rgba8,
@@ -5780,8 +5627,7 @@ static void metal_error_recovery_tests(pl_log log)
         printf("metal: stale committed_gen does not over-poison ok\n");
     }
 
-    // Repeated recoveries: failed-generation tracking stays bounded while
-    // live resources (both old successful and failed ones) remain accurate.
+    // Repeated recoveries keep failed-gen tracking bounded.
     pl_buf persist = pl_buf_create(gpu, pl_buf_params(
         .size = sizeof(src),
         .host_writable = true,
@@ -5818,17 +5664,15 @@ static void metal_error_recovery_tests(pl_log log)
     }
     REQUIRE(p->num_failed_gens <= MTL_FAILED_GEN_RING);
     REQUIRE(p->num_failed_gens == MTL_FAILED_GEN_RING);
-    // The first failed resource stays failed after its generation is evicted
-    // from the bounded ring.
+    // Failed resource stays failed after its generation is evicted.
     REQUIRE(!pl_tex_poll(gpu, tex_first_fail, 0));
     REQUIRE(!pl_tex_poll(gpu, tex_first_fail, UINT64_MAX));
     REQUIRE(!pl_tex_download(gpu, pl_tex_transfer_params(
         .tex = tex_first_fail, .ptr = out)));
-    // The old successful buffer was not falsely marked failed.
+    // Prior successful buffer is not falsely marked failed.
     memset(out, 0, sizeof(out));
     REQUIRE(pl_buf_read(gpu, persist, 0, out, sizeof(out)));
     REQUIRE_MEMEQ(src, out, sizeof(src));
-    // Normal GPU work still works.
     pl_pass_run(gpu, &rp);
     memset(out, 0, sizeof(out));
     REQUIRE(pl_tex_download(gpu, pl_tex_transfer_params(
@@ -5841,9 +5685,8 @@ static void metal_error_recovery_tests(pl_log log)
     pl_buf_destroy(gpu, &persist);
     printf("metal: repeated recovery with bounded failed-gen tracking ok\n");
 
-    // Swapchain: if a drawable is available, fail the committed work and then
-    // publish the error after another uncommitted drawable clear so
-    // swap_buffers() must detect/discard the frame instead of presenting it.
+    // Fail committed frame, publish error after an uncommitted clear;
+    // swap_buffers() must discard the frame instead of presenting.
     {
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.drawableSize = CGSizeMake(16, 16);
@@ -5879,7 +5722,7 @@ static void metal_error_recovery_tests(pl_log log)
     pl_tex_destroy(gpu, &tex);
     pl_metal_destroy(&m);
 
-    // Unrecoverable device error remains sticky and pl_metal_recover() fails.
+    // Unrecoverable device error stays sticky across recover.
     pl_metal bad = pl_metal_create(log, NULL);
     REQUIRE(bad);
     pl_gpu bgpu = bad->gpu;
@@ -6251,7 +6094,7 @@ static void metal_shader_cache_tests(pl_log log)
     pl_pass_destroy(gpu, &a1);
     REQUIRE([pso1 retainCount] == rc_base - 1); // sentinel + cache
 
-    // Runtime-only pass properties must not create false PSO cache misses.
+    // Runtime-only pass properties must not cause PSO cache misses.
     for (int i = 0; i < 4; i++) {
         pl_pass a = metal_cache_raster_pass_ex(gpu, "rgba8", frag_a, NULL,
                                                true, PL_PRIM_TRIANGLE_STRIP,
@@ -6266,7 +6109,7 @@ static void metal_shader_cache_tests(pl_log log)
     REQUIRE_CMP(s.pipeline_compiles, ==, 1, PRIu64);
     REQUIRE_CMP(s.library_compiles, ==, 2, PRIu64);
 
-    // Different target format misses the pipeline cache but reuses stages.
+    // Different target format misses pipeline but reuses stages.
     pl_pass b = metal_cache_raster_pass(gpu, "rgba16hf", frag_a);
     REQUIRE(b);
     mtl_pass_cache_get_stats(gpu, &s);
@@ -6275,7 +6118,7 @@ static void metal_shader_cache_tests(pl_log log)
     REQUIRE_CMP(s.stage_hits, ==, 2, PRIu64);
     pl_pass_destroy(gpu, &b);
 
-    // Shader source, blend state, and vertex layout are pipeline key inputs.
+    // Shader source, blend state, and vertex layout key the pipeline.
     pl_pass c = metal_cache_raster_pass(gpu, "rgba8", frag_b);
     REQUIRE(c);
     pl_pass_destroy(gpu, &c);
@@ -6296,7 +6139,7 @@ static void metal_shader_cache_tests(pl_log log)
     REQUIRE_CMP(s.pipeline_compiles, ==, 6, PRIu64);
     REQUIRE_CMP(s.library_compiles, ==, 3, PRIu64);
 
-    // Compute pass caches pipeline and threadgroup size.
+    // Compute pipeline key includes threadgroup size.
     pl_pass d1 = metal_cache_compute_pass(gpu, "buf");
     REQUIRE(d1);
     struct pl_pass_metal *dm = PL_PRIV(d1);
@@ -6313,7 +6156,7 @@ static void metal_shader_cache_tests(pl_log log)
     REQUIRE_CMP(s.pipeline_compiles, ==, 7, PRIu64);
     REQUIRE_CMP(s.library_compiles, ==, 4, PRIu64);
 
-    // Descriptor metadata and push-constant size are part of the stage key.
+    // Descriptor metadata and push-constant size key the stage.
     pl_pass d3 = metal_cache_compute_pass(gpu, "other_buf");
     REQUIRE(d3);
     pl_pass_destroy(gpu, &d3);
@@ -6325,7 +6168,7 @@ static void metal_shader_cache_tests(pl_log log)
     REQUIRE_CMP(s.pipeline_compiles, ==, 9, PRIu64);
     REQUIRE_CMP(s.library_compiles, ==, 6, PRIu64);
 
-    // Bumping the cache key version must force a full recompile.
+    // Bumping cache key version forces recompilation.
     mtl_pass_cache_set_key_version(gpu, 3);
     pl_pass v = metal_cache_raster_pass(gpu, "rgba8", frag_a);
     REQUIRE(v);
@@ -6335,7 +6178,7 @@ static void metal_shader_cache_tests(pl_log log)
     REQUIRE_CMP(s.library_compiles, ==, 8, PRIu64);
     pl_pass_destroy(gpu, &v);
 
-    // Explicit invalidation drops all entries and releases cached references.
+    // Explicit invalidation drops entries and releases cached refs.
     mtl_pass_cache_invalidate(gpu);
     mtl_pass_cache_get_stats(gpu, &s);
     REQUIRE_CMP(s.stage_entries, ==, 0, PRIu64);
@@ -6357,7 +6200,7 @@ static void metal_shader_cache_tests(pl_log log)
     REQUIRE_CMP(s.stage_entries, ==, 2, PRIu64);
     pl_pass_destroy(gpu, &inv);
 
-    // Async failure flag observed on the render thread must invalidate.
+    // Async failure flag invalidates the cache on the render thread.
     atomic_store_explicit(&mp->cb_failed->failed, 1, memory_order_release);
     REQUIRE(!metal_wait_gen(mp, mp->current_gen + 1, 0));
     REQUIRE(mp->failed && mp->is_failed);
@@ -6374,7 +6217,7 @@ static void metal_shader_cache_tests(pl_log log)
     pl_metal_destroy(&metal);
     pl_cache_destroy(&cache);
 
-    // Bounded LRU eviction: shrink capacity to two entries for the test.
+    // Shrink LRU capacity to two entries for the test.
     pl_metal lru_metal = metal_cache_create_gpu(log, NULL, &cache);
     pl_gpu lru = lru_metal->gpu;
     mtl_pass_cache_set_capacity_for_test(lru, 2, 2);
@@ -6384,7 +6227,7 @@ static void metal_shader_cache_tests(pl_log log)
     pl_pass lb = metal_cache_raster_pass(lru, "rgba8", frag_b);
     REQUIRE(lb);
     pl_pass_destroy(lru, &lb);
-    // Touch A so B is the LRU pipeline entry.
+    // Touch A so B becomes the LRU entry.
     la = metal_cache_raster_pass(lru, "rgba8", frag_a);
     REQUIRE(la);
     pl_pass_destroy(lru, &la);
@@ -6398,7 +6241,6 @@ static void metal_shader_cache_tests(pl_log log)
     REQUIRE_CMP(s.stage_entries, ==, 2, PRIu64);
     REQUIRE_CMP(s.pipeline_compiles, ==, 3, PRIu64);
     REQUIRE(s.evictions >= 2);
-    // B was evicted; recreating it must compile again.
     lb = metal_cache_raster_pass(lru, "rgba8", frag_b);
     REQUIRE(lb);
     pl_pass_destroy(lru, &lb);
@@ -6408,7 +6250,7 @@ static void metal_shader_cache_tests(pl_log log)
     pl_metal_destroy(&lru_metal);
     pl_cache_destroy(&cache);
 
-    // Entry-point rename failure must abort shader compilation cleanly.
+    // Entry-point rename failure aborts shader compilation.
     pl_metal rename_metal = metal_cache_create_gpu(log, NULL, &cache);
     mtl_pass_cache_test_fail_next_entry_rename(rename_metal->gpu);
     pl_pass bad_rename = metal_cache_raster_pass(rename_metal->gpu, "rgba8",
@@ -6445,7 +6287,7 @@ static void metal_archive_cache_tests(pl_log log)
 
     struct mtl_shader_cache_stats s;
 
-    // ---- persistence, invalidation preservation, and concurrent reopen ----
+    // Persistence, invalidation, and concurrent reopen.
     pl_cache c1;
     pl_metal m1 = metal_cache_create_gpu(log, dir1, &c1);
     pl_pass p1 = metal_cache_raster_pass(m1->gpu, "rgba8", frag_a);
@@ -6466,13 +6308,11 @@ static void metal_archive_cache_tests(pl_log log)
     REQUIRE(strstr(path1, "-spvc") != NULL);
     REQUIRE(strstr(path1, "-os") != NULL);
 
-    // Cache hit still renders correctly.
     pl_pass p1_hit = metal_cache_raster_pass(m1->gpu, "rgba8", frag_a);
     REQUIRE(p1_hit);
     metal_cache_render_check(m1->gpu, p1_hit, 0.25f, 0.5f, 0.75f);
     pl_pass_destroy(m1->gpu, &p1_hit);
     pl_pass_destroy(m1->gpu, &p1);
-    // Multiple pipelines in one archive must serialize cleanly.
     pl_pass p1_b = metal_cache_raster_pass(m1->gpu, "rgba8", frag_b);
     REQUIRE(p1_b);
     pl_pass_destroy(m1->gpu, &p1_b);
@@ -6482,7 +6322,7 @@ static void metal_archive_cache_tests(pl_log log)
     mtl_pass_cache_get_stats(m1->gpu, &s);
     REQUIRE(s.archive_adds >= 3);
 
-    // Invalidation clears memory but preserves and serializes dirty archive.
+    // Invalidation preserves and serializes the dirty archive.
     mtl_pass_cache_invalidate(m1->gpu);
     mtl_pass_cache_get_stats(m1->gpu, &s);
     REQUIRE_CMP(s.stage_entries, ==, 0, PRIu64);
@@ -6505,9 +6345,8 @@ static void metal_archive_cache_tests(pl_log log)
     pl_metal_destroy(&m1);
     pl_cache_destroy(&c1);
 
-    // Two GPU instances open the same archive concurrently. Simulate another
-    // writer changing the file; both instances must detect the change and
-    // skip saving instead of overwriting/deleting it.
+    // Two GPUs share an archive; an external writer changes the file and
+    // both must skip saving rather than overwrite or delete it.
     pl_cache c2, c3, c4;
     pl_metal m2 = metal_cache_create_gpu(log, dir1, &c2);
     pl_metal m3 = metal_cache_create_gpu(log, dir1, &c3);
@@ -6558,8 +6397,7 @@ static void metal_archive_cache_tests(pl_log log)
     REQUIRE_CMP(s.archive_conflicts, ==, 1, PRIu64);
     REQUIRE_CMP(s.archive_errors, ==, 0, PRIu64);
     REQUIRE(stat(path1, &st) == 0 && st.st_size == 15);
-    // Detach the cache before destroying these GPUs so their dirty archives
-    // are not serialized while the external file is in place.
+    // Detach caches so destroy does not serialize over the external file.
     pl_gpu_set_cache(m2->gpu, NULL);
     pl_cache_destroy(&c2);
     pl_metal_destroy(&m2);
@@ -6580,7 +6418,7 @@ static void metal_archive_cache_tests(pl_log log)
     pl_cache_destroy(&c4);
     pl_metal_destroy(&m4);
 
-    // ---- versioned identity, corrupt fallback, and pruning ----
+    // Versioned identity, corrupt fallback, and pruning.
     pl_cache ca;
     pl_metal ma = metal_cache_create_gpu(log, dir2, &ca);
     pl_pass pa = metal_cache_raster_pass(ma->gpu, "rgba8", frag_a);
@@ -6612,7 +6450,6 @@ static void metal_archive_cache_tests(pl_log log)
     REQUIRE(stat(pathb, &st) == 0);
     REQUIRE((st.st_mode & 0777) == 0600);
 
-    // Corrupt the version-2 archive and add old archives to test pruning.
     FILE *fp = fopen(pathb, "wb");
     REQUIRE(fp);
     REQUIRE(fwrite("not a metal archive", 1, 19, fp) == 19);
@@ -6651,8 +6488,7 @@ static void metal_archive_cache_tests(pl_log log)
     REQUIRE(stat(pathb, &st) == 0);
     REQUIRE((st.st_mode & 0777) == 0600);
     REQUIRE(st.st_size > 19);
-    // The good key-version-1 archive was not deleted or altered by the
-    // corrupt fallback, and pruning bounded the archive count.
+    // Corrupt fallback preserves the good archive; pruning stays bounded.
     REQUIRE(access(patha, F_OK) == 0);
     REQUIRE(stat(patha, &st) == 0);
     REQUIRE(st.st_size == size_a);
@@ -6661,7 +6497,6 @@ static void metal_archive_cache_tests(pl_log log)
     pl_cache_destroy(&cc);
     pl_metal_destroy(&mc);
 
-    // The surviving key-version-1 archive still loads cleanly.
     pl_cache cd;
     pl_metal md = metal_cache_create_gpu(log, dir2, &cd);
     pl_pass pd = metal_cache_raster_pass(md->gpu, "rgba8", frag_a);
@@ -6697,7 +6532,7 @@ static void metal_archive_safety_tests(pl_log log)
     char dir[PATH_MAX], backup[PATH_MAX], path_copy[PATH_MAX];
     struct stat st;
 
-    // ---- tainted archive is never serialized; old good file preserved ----
+    // Tainted archives are never serialized.
     REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "taint"));
     pl_cache cache;
     pl_metal metal = metal_cache_create_gpu(log, dir, &cache);
@@ -6741,14 +6576,13 @@ static void metal_archive_safety_tests(pl_log log)
     REQUIRE_CMP(s.archive_saves, ==, 0, PRIu64);
     REQUIRE_CMP(s.archive_conflicts, ==, 0, PRIu64);
     REQUIRE(metal_cache_files_equal(path_copy, backup));
-    // Keep the cache attached through destroy to verify tainted archives are
-    // not serialized on teardown either.
+    // Keep cache attached through destroy to verify no teardown save.
     pl_metal_destroy(&metal2);
     REQUIRE(metal_cache_files_equal(path_copy, backup));
     pl_cache_destroy(&cache);
     metal_cache_remove_dir(dir);
 
-    // ---- unsafe archive directory mode is rejected ----
+    // Unsafe archive directory mode is rejected.
     REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "badmode"));
     REQUIRE(chmod(dir, 0755) == 0);
     metal = metal_cache_create_gpu(log, dir, &cache);
@@ -6766,7 +6600,7 @@ static void metal_archive_safety_tests(pl_log log)
     REQUIRE(chmod(dir, 0700) == 0);
     metal_cache_remove_dir(dir);
 
-    // ---- unsafe PL_METAL_ARCHIVE_DIR environment values are rejected ----
+    // Unsafe PL_METAL_ARCHIVE_DIR environment values are rejected.
     REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "envbad"));
     REQUIRE(chmod(dir, 0770) == 0);
     REQUIRE(setenv("PL_METAL_ARCHIVE_DIR", dir, 1) == 0);
@@ -6808,7 +6642,7 @@ static void metal_archive_safety_tests(pl_log log)
     pl_metal_destroy(&metal);
     unsetenv("PL_METAL_ARCHIVE_DIR");
 
-    // ---- symlinked archive directory is rejected ----
+    // Symlinked archive directory is rejected.
     char parent[PATH_MAX], target[PATH_MAX], link[PATH_MAX];
     REQUIRE(metal_cache_temp_dir(parent, sizeof(parent), "symparent"));
     REQUIRE(metal_cache_temp_dir(target, sizeof(target), "symtarget"));
@@ -6830,7 +6664,7 @@ static void metal_archive_safety_tests(pl_log log)
     metal_cache_remove_dir(parent);
     metal_cache_remove_dir(target);
 
-    // ---- symlinked archive file is rejected and untouched ----
+    // Symlinked archive file is rejected and untouched.
     REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "symfile"));
     metal = metal_cache_create_gpu(log, dir, &cache);
     pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
@@ -6866,7 +6700,7 @@ static void metal_archive_safety_tests(pl_log log)
     pl_metal_destroy(&metal);
     metal_cache_remove_dir(dir);
 
-    // ---- FIFO at archive path is rejected without blocking ----
+    // FIFO at archive path is rejected without blocking.
     REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "fifo"));
     metal = metal_cache_create_gpu(log, dir, &cache);
     pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
@@ -6892,7 +6726,7 @@ static void metal_archive_safety_tests(pl_log log)
     pl_metal_destroy(&metal);
     metal_cache_remove_dir(dir);
 
-    // ---- existing archive with unsafe permissions is rejected ----
+    // Existing archive with unsafe permissions is rejected.
     REQUIRE(metal_cache_temp_dir(dir, sizeof(dir), "filemode"));
     metal = metal_cache_create_gpu(log, dir, &cache);
     pass = metal_cache_raster_pass(metal->gpu, "rgba8", frag_a);
@@ -6926,13 +6760,12 @@ int main()
 {
     pl_log log = pl_test_logger();
 
-    // Pure capability/config tests do not require a GPU or SPIR-V compiler.
+    // Pure capability/config tests need no GPU or SPIR-V compiler.
     metal_display_caps_tests();
 
     pl_metal metal = pl_metal_create(log, NULL);
     if (!metal) {
-        // pl_metal_create needs an Apple7+ Metal device and a SPIR-V compiler
-        // (libshaderc/glslang) for the GLSL → SPIR-V step.
+        // pl_metal_create needs an Apple7+ GPU and SPIR-V compiler.
         printf("no Metal device or SPIR-V compiler available — skipping\n");
         pl_log_destroy(&log);
         return SKIP;
@@ -6943,7 +6776,7 @@ int main()
     REQUIRE(metal->device);
     REQUIRE(metal->queue);
 
-    // Format table registered + survived pl_gpu_finalize() validation.
+    // Format table survived pl_gpu_finalize() validation.
     REQUIRE(gpu->num_formats > 0);
     printf("metal: %d formats registered\n", gpu->num_formats);
     size_t max_texel = 0;
@@ -6956,7 +6789,6 @@ int main()
     REQUIRE(gpu->limits.max_buffer_texels <=
             gpu->limits.max_buf_size / max_texel);
 
-    // Named lookups the renderer relies on must resolve.
     REQUIRE(pl_find_named_fmt(gpu, "r8"));
     REQUIRE(pl_find_named_fmt(gpu, "rgba8"));
     REQUIRE(pl_find_named_fmt(gpu, "rgba16hf"));
@@ -6981,13 +6813,11 @@ int main()
     REQUIRE(bgra8->caps & PL_FMT_CAP_TEXEL_UNIFORM);
     REQUIRE(!(bgra8->caps & PL_FMT_CAP_TEXEL_STORAGE));
 
-    // Sampleable+renderable rgba8 is the renderer's workhorse format.
     pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
     REQUIRE(rgba8->caps & PL_FMT_CAP_SAMPLEABLE);
     REQUIRE(rgba8->caps & PL_FMT_CAP_RENDERABLE);
     REQUIRE(rgba8->caps & PL_FMT_CAP_LINEAR);
 
-    // ---- buffer round-trip (gpu_tex.m: buf_create/write/read) ----
     {
         uint8_t src[256], dst[256];
         for (int i = 0; i < 256; i++)
@@ -7006,7 +6836,6 @@ int main()
         printf("metal: buffer round-trip ok\n");
     }
 
-    // ---- texture round-trip (gpu_tex.m: tex_create/upload/download) ----
     {
         const int W = 4, H = 4;
         uint8_t src[W * H * 4], dst[W * H * 4];
@@ -7034,7 +6863,6 @@ int main()
         printf("metal: texture round-trip ok\n");
     }
 
-    // ---- render round-trip: GLSL → SPIR-V → MSL → PSO → draw → readback ----
     {
         const int W = 8, H = 8;
         pl_tex target = pl_tex_create(gpu, pl_tex_params(
@@ -7073,11 +6901,10 @@ int main()
         REQUIRE(pass);
         printf("metal: render pass created (GLSL→MSL→PSO ok)\n");
 
-        // Time the pass with a pl_timer (GPU timestamps via completion handler).
         pl_timer timer = pl_timer_create(gpu);
         REQUIRE(timer);
 
-        // Oversized triangle covering the whole [-1,1] clip square.
+        // Oversized triangle covers the full [-1,1] clip square.
         static const float verts[6] = { -1, -1,  3, -1,  -1, 3 };
         pl_pass_run(gpu, pl_pass_run_params(
             .pass = pass,
@@ -7094,8 +6921,8 @@ int main()
             .tex = target, .ptr = px,
         )));
 
-        // The completion handler that publishes the timing fires asynchronously
-        // shortly after the command buffer completes — drain with a bounded poll.
+        // Completion handler publishes timing asynchronously after finish;
+        // drain with a bounded poll.
         pl_gpu_finish(gpu);
         uint64_t gpu_ns = 0;
         for (int i = 0; i < 10000 && !gpu_ns; i++)
@@ -7103,10 +6930,8 @@ int main()
         printf("metal: render pass GPU time = %llu ns\n",
                (unsigned long long) gpu_ns);
         REQUIRE(gpu_ns > 0);
-        // Ring is drained: the next query yields no further result.
         REQUIRE(pl_timer_query(gpu, timer) == 0);
         pl_timer_destroy(gpu, &timer);
-        // Expect ~ (0.25, 0.5, 0.75, 1.0) * 255 = (64, 128, 191, 255).
         printf("metal: rendered pixel[0] = (%d,%d,%d,%d) expect ~(64,128,191,255)\n",
                px[0], px[1], px[2], px[3]);
         REQUIRE(abs((int) px[0] - 64)  <= 2);
@@ -7119,7 +6944,6 @@ int main()
         printf("metal: render round-trip ok\n");
     }
 
-    // ---- MTL_TEX export/import round-trip ----
     {
         const int W = 4, H = 4;
         uint8_t src[W * H * 4], dst[W * H * 4];
@@ -7165,10 +6989,8 @@ int main()
         printf("metal: MTL_TEX export/import round-trip ok\n");
     }
 
-    // ---- external MTLTexture wrapper cache ----
     metal_tex_cache_tests(gpu, metal, log);
 
-    // ---- swapchain lifecycle over a headless CAMetalLayer ----
     {
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.drawableSize = CGSizeMake(16, 16);
@@ -7185,7 +7007,6 @@ int main()
             printf("metal: swapchain frame %dx%d fmt=%s\n",
                    frame.fbo->params.w, frame.fbo->params.h,
                    frame.fbo->params.format->name);
-            // The drawable's texture is a valid render target: clear it.
             pl_tex_clear(gpu, frame.fbo, (float[4]){0.1f, 0.2f, 0.3f, 1.0f});
             REQUIRE(pl_swapchain_submit_frame(sw));
             pl_swapchain_swap_buffers(sw);
@@ -7196,67 +7017,49 @@ int main()
         pl_swapchain_destroy(&sw);
     }
 
-    // ---- presentation feedback (seam + swapchain lifecycle) ----
     metal_present_feedback_seam_tests();
     metal_present_feedback_swapchain_tests(metal);
 
-    // ---- display fallback, public reset and EDR metadata updates ----
     metal_swapchain_display_tests(metal);
 
-    // ---- custom queue parameter ownership ----
     metal_queue_param_test(log, metal);
 
-    // ---- MetalFX spatial upscaler ----
     metal_fx_tests(gpu);
 
-    // ---- imported 1D/3D textures: blits, clears, invalid types ----
     metal_import_dimensional_tests(gpu);
 
-    // ---- IOSurface import ----
     metal_iosurface_tests(gpu);
 
-    // ---- all vertex formats advertised with PL_FMT_CAP_VERTEX ----
     metal_vertex_format_tests(gpu);
 
-    // ---- all READWRITE formats as read_write storage images ----
     metal_readwrite_tests(gpu);
 
-    // ---- per-pipeline compute workgroup limits ----
     metal_workgroup_limit_tests(gpu);
 
-    // ---- completion-driven GPU timers ----
     metal_timer_tests(gpu);
     metal_per_pass_timer_tests(gpu);
     metal_upload_timer_tests(gpu);
 
-    // ---- upload paths: private storage, buffer source, 3D pitches ----
     metal_upload_tests(gpu);
 
-    // ---- temporary upload memory budgets/trimming ----
     metal_upload_trim_tests(gpu);
     metal_upload_trim_completion_test(log);
 
-    // ---- texel-buffer descriptors and sampled/storage bindings ----
     metal_texel_buffer_tests(gpu);
 
-    // ---- 1D/3D compute-emulated blits ----
     metal_blit_1d_3d_tests(gpu);
 
-    // ---- deferred upload callbacks and resource retention ----
     metal_callback_tests(gpu);
     metal_nonblocking_wait_tests(gpu);
     metal_cmd_buffer_fail_test(log);
     metal_callback_destroy_test(log);
 
-    // ---- recoverable command-buffer errors and fatal device failure ----
     metal_error_recovery_tests(log);
 
-    // ---- compiled Metal shader/pipeline cache ----
     metal_shader_cache_tests(log);
     metal_archive_cache_tests(log);
     metal_archive_safety_tests(log);
 
-    // ---- full libplacebo GPU test suite against the Metal backend ----
     printf("metal: --- running libplacebo gpu test suite ---\n");
     pl_buffer_tests(gpu);
     printf("metal: pl_buffer_tests passed\n");
@@ -7265,7 +7068,6 @@ int main()
     gpu_shader_tests(gpu);
     printf("metal: gpu_shader_tests passed\n");
 
-    // ---- cached limit validation failure path (uses its own GPU) ----
     metal_cached_limit_failure_test(log);
 
     pl_metal_destroy(&metal);

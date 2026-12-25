@@ -15,28 +15,10 @@
  * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Metal GPU backend — swapchain (CAMetalLayer present).
+/* Metal GPU backend swapchain (CAMetalLayer present).
  *
- * start_frame vends the next CAMetalDrawable and wraps its texture as a
- * renderable pl_tex (via PL_HANDLE_MTL_TEX import); the caller renders into it
- * through the normal libplacebo pass path; swap_buffers flushes pending GPU
- * work and presents the drawable on the libplacebo queue.
- *
- * Layer configuration (pixel format, CGColorSpace, EDR) is updated from
- * colorspace_hint(). Colorspace_hint() may be called while a frame is in
- * progress; in that case the new configuration is applied before the next
- * nextDrawable (CAMetalLayer properties must be set before vending a drawable).
- *
- * MRC (no -fobjc-arc): drawable/layer/condition are explicitly retained and
- * released on every path. The completed-handler block captures only raw
- * pointers; ownership of the drawable reference and the condition reference is
- * explicitly transferred to the handler. The wrapped drawable pl_tex is kept
- * in a pending-frame slot until its completion handler has fired and is only
- * destroyed on the render thread (pl_gpu is not thread-safe), after presentation.
- *
- * Opt-in presentation feedback registers a presented-handler block that retains
- * only the standalone refcounted feedback state (never the swapchain, layer,
- * drawable, or GPU), so callbacks may safely outlive swapchain destruction.
+ * Wraps drawables as renderable pl_tex and presents them via the libplacebo
+ * queue. Layer config changes are deferred until before the next drawable.
  */
 
 #import <Foundation/Foundation.h>
@@ -50,7 +32,8 @@
 #include <pthread.h>
 #include <Block.h>
 
-// Interne Header VOR <libplacebo/metal.h> (PL_DEPRECATED_IN-Redefine, siehe gpu.h).
+// Internal headers must precede libplacebo/metal.h (gpu.h redefines
+// PL_DEPRECATED_IN).
 #include "gpu.h"
 #include "swapchain.h"
 #include "../swapchain.h"
@@ -58,16 +41,14 @@
 
 #include <libplacebo/metal.h>
 
-// Legacy/internal entry point (still used by the existing test harness).
+// Legacy/internal entry point used by the test harness.
 pl_swapchain pl_metal_swapchain_create(pl_gpu gpu, void *layer_ptr);
 
 #define MTL_MAX_PENDING_FRAMES 8
 
-// Refcounted presentation feedback state. Deliberately standalone (no
-// pointers back to the swapchain, GPU, layer, or drawable) so a presented
-// handler can outlive pl_swapchain_destroy() safely. `presented_time` is a
-// CFTimeInterval in seconds on the CACurrentMediaTime() host clock, matching
-// MTLDrawable.presentedTime.
+// Standalone refcounted presentation feedback state, so presented handlers can
+// outlive pl_swapchain_destroy(). `presented_time` is a CFTimeInterval in
+// seconds on CACurrentMediaTime(), matching MTLDrawable.presentedTime.
 struct mtl_present_feedback {
     _Atomic int refs;
     pthread_mutex_t lock;
@@ -178,10 +159,8 @@ bool mtl_present_feedback_query_at(struct mtl_present_feedback *fb,
     return true;
 }
 
-// Objective-C owner for the feedback reference held by a presented-handler
-// block. The handler consumes the reference when it runs; if the block is
-// destroyed without ever running (e.g. a discarded/never-presented drawable),
-// -dealloc consumes it instead. Exactly one of the two paths releases it.
+// Consumes one feedback reference when the handler runs, or on -dealloc if the
+// block is destroyed without running (e.g. a discarded drawable).
 @interface PLMetalPresentFeedbackBox : NSObject {
     struct mtl_present_feedback *fb; // owned reference, or NULL once consumed
     uint64_t swap_seq;
@@ -232,10 +211,8 @@ bool mtl_present_feedback_query_at(struct mtl_present_feedback *fb,
 
 @end
 
-// Create a copied presented-handler block that owns one feedback reference via
-// PLMetalPresentFeedbackBox. The caller owns the returned block (+1) and must
-// pass it to addPresentedHandler: (which copies/retains it) and then
-// Block_release() its own reference.
+// Create a copied presented-handler block owning one feedback reference (+1);
+// caller must Block_release() it after addPresentedHandler: copies it.
 static MTLDrawablePresentedHandler create_presented_handler(
     struct mtl_present_feedback *fb, uint64_t swap_seq)
 {
@@ -255,7 +232,7 @@ static MTLDrawablePresentedHandler create_presented_handler(
             drawable ? drawable.presentedTime : 0.0;
         [box presentedAtTime:presented_time];
     });
-    [box release]; // the copied block owns the box reference now
+    [box release]; // the copied block owns the box
     return handler;
 }
 
@@ -267,8 +244,7 @@ void mtl_present_feedback_test_discard_handler(struct mtl_present_feedback *fb,
         Block_release(handler);
 }
 
-// Minimal test stand-in for a presented drawable; only `presentedTime` is read
-// by the presented handler.
+// Test stand-in for a presented drawable; only `presentedTime` is read.
 @interface PLMetalTestPresentedDrawable : NSObject {
     CFTimeInterval test_presented_time;
 }
@@ -311,7 +287,7 @@ void mtl_present_feedback_test_run_handler(struct mtl_present_feedback *fb,
 
 struct mtl_sw_pending {
     pl_tex fbo;         // wrapped drawable texture, destroyed on render thread
-    bool in_use;        // owned by render thread (set/cleared there)
+    bool in_use;        // render-thread owned
     bool completed;     // set by completion handler, guarded by cond
 };
 
@@ -323,9 +299,9 @@ struct pl_sw_metal {
     void *cond;             // NSCondition *            (+1 retained)
 
     // Presentation / backpressure state
-    int swapchain_depth;    // requested frames in flight, clamped to [1, 3]
-    int frames_in_flight;   // presented but not yet completed; guarded by cond
-    bool submitted;         // submit_frame() called for the current frame
+    int swapchain_depth;    // requested frames in flight, clamped [1, 3]
+    int frames_in_flight;   // presented but incomplete; guarded by cond
+    bool submitted;         // submit_frame() called for current frame
     struct mtl_sw_pending pending[MTL_MAX_PENDING_FRAMES];
     struct mtl_present_feedback *feedback; // owned ref, or NULL if disabled
 
@@ -334,25 +310,25 @@ struct pl_sw_metal {
     int color_bits;
     bool disable_10bit_sdr;
 
-    // Detected or caller-supplied display capabilities (fallback hint only).
+    // Display capabilities, used for fallback hints only.
     struct pl_metal_display_info display_info;
 
     // Active layer configuration
     MTLPixelFormat pixel_format;
     CFStringRef cs_name;    // static CGColorSpace name, non-owning; NULL = nil
     bool edr;
-    bool config_dirty;      // defer applying to the layer until nextDrawable
+    bool config_dirty;      // defer applying to layer until nextDrawable
     struct pl_color_space csp;  // what the layer signal actually is
     enum pl_alpha_mode alpha;
 
-    // Cached capability/format lookups to avoid per-frame scans.
+    // Cached format lookups to avoid per-frame scans.
     bool has_bgr10;
     bool has_rgba16f;
     MTLPixelFormat drawable_fmt_pf;
     pl_fmt drawable_fmt;
     bool drawable_fmt_valid;
 
-    // Last normalized colorspace hint, to skip no-op hints entirely.
+    // Last normalized hint, to skip no-op updates.
     bool have_last_hint;
     bool last_hint_explicit;
     struct pl_color_space last_hint;
@@ -368,8 +344,7 @@ static inline NSCondition *sw_cond(struct pl_sw_metal *p)
     return (__bridge NSCondition *) p->cond;
 }
 
-// Find a pl_fmt that corresponds to a MTLPixelFormat and is usable as a
-// render target + blit source/destination (the swapchain fbo contract).
+// Find a renderable/blit-capable pl_fmt matching a MTLPixelFormat.
 static pl_fmt find_fmt_for_mtl(pl_gpu gpu, MTLPixelFormat pf, bool need_render_blit)
 {
     for (int i = 0; i < gpu->num_formats; i++) {
@@ -389,14 +364,12 @@ static pl_fmt find_fmt_for_mtl(pl_gpu gpu, MTLPixelFormat pf, bool need_render_b
 
 static bool layer_supports_edr(CAMetalLayer *layer)
 {
-    // wantsExtendedDynamicRangeContent is available on macOS 10.11+, but
-    // probe rather than messaging an unrecognized selector (e.g. on tvOS).
+    // Available on macOS 10.11+; probe because tvOS lacks the selector.
     return [layer respondsToSelector:
             @selector(setWantsExtendedDynamicRangeContent:)];
 }
 
-// Query NSScreen EDR headroom without linking AppKit: only if AppKit is
-// already loaded (e.g. in a GUI app/mpv), and only on the main thread.
+// Query NSScreen EDR headroom without linking AppKit; main thread only.
 static enum pl_metal_display_support probe_screen_hdr(CGDirectDisplayID did)
 {
     if (![NSThread isMainThread])
@@ -430,7 +403,7 @@ static enum pl_metal_display_support probe_screen_hdr(CGDirectDisplayID did)
             }
 
             // Do not fall back to NSScreen.mainScreen: it tracks the key
-            // window's screen, not CGMainDisplayID().
+            // window, not CGMainDisplayID().
             SEL maxEdrSel = sel_registerName(
                 "maximumPotentialExtendedDynamicRangeColorComponentValue");
             if (![candidate respondsToSelector:maxEdrSel])
@@ -463,8 +436,7 @@ PL_API bool pl_metal_probe_display(uint32_t display_id,
         return false;
     }
 
-    // CoreGraphics display color space access is safe off the main thread and
-    // reliably reports wide-gamut display profiles (e.g. Display P3).
+    // CGDisplayCopyColorSpace is thread-safe and reports wide-gamut profiles.
     CGColorSpaceRef cs = CGDisplayCopyColorSpace(did);
     if (cs) {
         if (@available(macOS 10.12, *)) {
@@ -525,11 +497,9 @@ struct sei_light_level {
     uint16_t max_fall;
 } __attribute__((packed));
 
-// Forward libplacebo HDR10 static metadata to CAEDRMetadata (24-byte MDCV +
-// 4-byte CLLI, big-endian, matching MoltenVK's CAEDRMetadata conversion).
-// Returns an autoreleased object or nil. `scale` is the optical output scale
-// for the layer's buffer encoding; normalized PQ/HLG code values use 10000
-// (per CAEDRMetadata.h).
+// Convert HDR10 static metadata (24-byte MDCV + 4-byte CLLI, big-endian) to
+// CAEDRMetadata. Returns an autoreleased object or nil; `scale` is the layer's
+// optical output scale (10000 for normalized PQ/HLG code values).
 static CAEDRMetadata *create_hdr10_metadata(const struct pl_hdr_metadata *hdr,
                                             float scale)
 {
@@ -578,33 +548,8 @@ static CAEDRMetadata *create_hdr10_metadata(const struct pl_hdr_metadata *hdr,
     return meta;
 }
 
-// Choose the layer pixel format / CGColorSpace / EDR state for a colorspace
-// hint, and report the colorspace which matches the layer's signal encoding.
-//
-// The mapping mirrors libplacebo's Vulkan/MoltenVK path on macOS:
-//  - SDR opaque (default color_bits=0, !disable_10bit_sdr): 10-bit direct-to-
-//    display BGR10A2Unorm + sRGB, EDR off, report {BT709, SRGB}. With alpha
-//    (alpha_bits>0) switch to BGRA8Unorm (BGR10A2 only has 2-bit alpha).
-//    color_bits<=8 or disable_10bit_sdr selects BGRA8Unorm. color_bits>10 or
-//    alpha_bits>8 selects RGBA16Float.
-//  - SDR Display P3: DisplayP3 CGColorSpace, report {DISPLAY_P3, SRGB}, same
-//    format rules.
-//  - HDR PQ/HLG (BT.709, Display P3 or BT.2020): direct signaling in 10-bit
-//    BGR10A2Unorm (opaque) or RGBA16Float (alpha/16-bit); ITUR_709 /
-//    DisplayP3 / ITUR_2100_PQ_HLG CGColorSpace + EDR on; report PQ/HLG (+hdr).
-//    EDRMetadata: HDR10 metadata for PQ, scene-referred HLGMetadata for HLG.
-//  - SCRGB (extended linear sRGB): RGBA16Float + ExtendedLinearSRGB + EDR on;
-//    report {BT709, SCRGB} for Vulkan/MoltenVK parity.
-//  - LINEAR: RGBA16Float + ExtendedLinear{SRGB,DisplayP3,ITUR_2020} + EDR on;
-//    report the matching primaries with LINEAR transfer.
-//  - If EDR is requested but CAMetalLayer cannot enable it, or if named
-//    colorspace creation fails in apply_layer_config(), fall back to SDR and
-//    report the actual configuration.
-//  - With no explicit hint (initial/reset), complete display capabilities are
-//    used as a best-effort fallback: an HDR/EDR-capable display selects HDR10
-//    PQ (BT.2020) when the layer supports EDR; otherwise a wide-color display
-//    selects SDR Display P3; unknown/incomplete/headless display info keeps
-//    SDR sRGB.
+// Map a colorspace hint and display capabilities to the layer pixel format,
+// CGColorSpace, EDR state, and reported colorspace.
 static struct pl_color_space normalize_hint(const struct pl_color_space *hint_in)
 {
     struct pl_color_space hint = hint_in ? *hint_in : pl_color_space_srgb;
@@ -633,10 +578,8 @@ void mtl_sw_choose_config(const struct mtl_sw_choose_params *params,
 
     struct pl_color_space hint = normalize_hint(params->hint);
 
-    // Automatic display capability fallback only applies when the caller has
-    // not supplied an explicit hint (initial/reset state), and only when the
-    // capability info is complete. Explicit hints are authoritative and must
-    // not be overridden by detected capabilities.
+    // Capability fallback only applies to implicit/reset hints with complete
+    // display info; explicit hints are authoritative.
     const bool display_known =
         params->display_info.wide_color != PL_METAL_DISPLAY_SUPPORT_UNKNOWN &&
         params->display_info.hdr != PL_METAL_DISPLAY_SUPPORT_UNKNOWN;
@@ -644,14 +587,12 @@ void mtl_sw_choose_config(const struct mtl_sw_choose_params *params,
         if (params->display_info.hdr == PL_METAL_DISPLAY_SUPPORT_SUPPORTED &&
             params->layer_supports_edr)
         {
-            // HDR/EDR-capable display: default to standard HDR10 PQ output.
-            // Metadata remains as supplied (empty here), preserving existing
-            // PQ metadata behavior.
+            // HDR/EDR-capable display: default to HDR10 PQ.
             hint = pl_color_space_hdr10;
         } else if (params->display_info.wide_color ==
                    PL_METAL_DISPLAY_SUPPORT_SUPPORTED)
         {
-            // Wide-color SDR display: expose Display P3 while keeping SDR.
+            // Wide-color display: expose SDR Display P3.
             hint = pl_color_space_srgb;
             hint.primaries = PL_COLOR_PRIM_DISPLAY_P3;
         }
@@ -709,8 +650,8 @@ void mtl_sw_choose_config(const struct mtl_sw_choose_params *params,
             return;
         }
 
-        // Unsupported primaries for direct PQ/HLG signaling: use the EDR
-        // linear container instead and let the renderer convert to linear.
+        // Unsupported primaries for direct PQ/HLG: use the EDR linear
+        // container and let the renderer convert to linear.
         out->unsupported_hdr_primaries = true;
         out->unsupported_primaries = hint.primaries;
         hint.primaries = PL_COLOR_PRIM_BT_709;
@@ -766,7 +707,7 @@ void mtl_sw_choose_config(const struct mtl_sw_choose_params *params,
     } else if (opaque && (color_bits == 0 || color_bits > 8) &&
                !params->disable_10bit_sdr && color_bits <= 10 && has_bgr10)
     {
-        // Default (color_bits == 0) and >8-bit SDR use 10-bit direct-to-display.
+        // Default (0) and >8-bit SDR use 10-bit direct-to-display.
         pf = MTLPixelFormatBGR10A2Unorm;
     } else {
         pf = MTLPixelFormatBGRA8Unorm;
@@ -824,11 +765,8 @@ static void choose_config(pl_swapchain sw, const struct pl_color_space *hint_in,
     *out_space = res.color_space;
 }
 
-// Push the active configuration onto the CAMetalLayer. Must be called with no
-// frame in progress (i.e. before nextDrawable). Direct property setting matches
-// MoltenVK's CAMetalLayer usage; no main-thread dispatch is required (and
-// dispatching to main could deadlock when mpv holds the main thread waiting on
-// the VO thread).
+// Apply the active config to the CAMetalLayer. Must be called with no drawable
+// in flight; set properties directly to avoid a main-thread deadlock in mpv.
 static void apply_layer_config(pl_swapchain sw)
 {
     struct pl_sw_metal *p = PL_PRIV(sw);
@@ -845,8 +783,8 @@ static void apply_layer_config(pl_swapchain sw)
         cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     }
 
-    // All layer properties must be set before nextDrawable; EDRMetadata in
-    // particular is documented as taking effect only if set before nextDrawable.
+    // All layer properties, including EDRMetadata, must be set before
+    // nextDrawable.
     layer.pixelFormat = p->pixel_format;
     layer.colorspace = cs;
     if (cs)
@@ -857,16 +795,16 @@ static void apply_layer_config(pl_swapchain sw)
         @autoreleasepool {
             CAEDRMetadata *meta = nil;
             if (p->csp.transfer == PL_COLOR_TRC_HLG) {
-                // Scene-referred HLG: system applies OOTF based on display
-                // peak brightness/ambient. HLGMetadata is the default.
+                // Scene-referred HLG: let the system apply OOTF based on
+                // display peak brightness/ambient. HLGMetadata is the default.
                 if ([CAEDRMetadata isAvailable])
                     meta = [CAEDRMetadata HLGMetadata];
             } else if (p->csp.transfer == PL_COLOR_TRC_PQ) {
-                // Direct PQ layer stores normalized PQ code values [0, 1].
+                // Direct PQ layer stores normalized PQ values [0, 1].
                 meta = create_hdr10_metadata(&p->csp.hdr, 10000.0f);
             }
-            // Extended linear layers (SCRGB/LINEAR): leave EDRMetadata nil;
-            // libplacebo already tone-maps and nil avoids CA tone mapping.
+            // Extended linear (SCRGB/LINEAR): leave EDRMetadata nil to avoid
+            // CA tone mapping; libplacebo already tone-maps.
             layer.EDRMetadata = meta;
         }
     } else {
@@ -875,9 +813,7 @@ static void apply_layer_config(pl_swapchain sw)
     layer.wantsExtendedDynamicRangeContent = edr ? YES : NO;
 }
 
-// Reap pending frames whose completion handler has fired: destroy the wrapped
-// pl_tex on the render thread and mark the slot free. Safe to call from any
-// swapchain entry point on the render thread; no-op if nothing completed.
+// Destroy wrapped textures of completed pending frames on the render thread.
 static void reap_pending_frames(pl_swapchain sw)
 {
     struct pl_sw_metal *p = PL_PRIV(sw);
@@ -912,9 +848,8 @@ static void mtl_sw_destroy(pl_swapchain sw)
         p->drawable = NULL;
     }
 
-    // Wait for all presented frames to complete before freeing the swapchain:
-    // completed handlers only touch `p` under `cond`, and the wait guarantees
-    // no handler can still be executing that critical section afterwards.
+    // Wait for all presented frames to complete before freeing the swapchain;
+    // completion handlers access `p` under `cond`.
     NSCondition *cond = sw_cond(p);
     [cond lock];
     while (p->frames_in_flight > 0)
@@ -929,8 +864,7 @@ static void mtl_sw_destroy(pl_swapchain sw)
         p->pending[i].completed = false;
     }
 
-    // Drop our feedback reference. Any still-pending presented handler holds
-    // its own reference and only touches the standalone feedback state.
+    // Drop our feedback reference; pending handlers hold their own.
     mtl_present_feedback_release(p->feedback);
     p->feedback = NULL;
 
@@ -961,8 +895,7 @@ static bool mtl_sw_get_present_info(pl_swapchain sw,
     if (!p->feedback)
         return false;
 
-    // MTLDrawable.presentedTime uses the same host time base as
-    // CACurrentMediaTime().
+    // MTLDrawable.presentedTime uses the CACurrentMediaTime() clock.
     return mtl_present_feedback_query_at(p->feedback, out,
                                          CACurrentMediaTime());
 }
@@ -989,8 +922,8 @@ static bool mtl_sw_resize(pl_swapchain sw, int *width, int *height)
         // Ignore a no-op assignment to avoid needless drawable churn.
         if (next.width != cur.width || next.height != cur.height)
             layer.drawableSize = next;
-        // Read back the actual value: subclasses (mpv's MetalLayer) may refuse
-        // some sizes, so report what the layer really ended up with.
+        // Read back actual value; subclasses (e.g. mpv's MetalLayer) may
+        // reject sizes.
         cur = layer.drawableSize;
     }
 
@@ -1035,8 +968,8 @@ static void mtl_sw_colorspace_hint(pl_swapchain sw, const struct pl_color_space 
                 pl_color_transfer_name(space.transfer));
     }
 
-    // Only touch CAMetalLayer when something actually changed. Never mutate
-    // layer properties while a drawable is alive; apply before nextDrawable.
+    // Only touch the layer when something changed; never mutate it while a
+    // drawable is alive.
     if (changed || p->config_dirty) {
         if (!p->drawable) {
             apply_layer_config(sw);
@@ -1071,8 +1004,7 @@ static bool mtl_sw_start_frame(pl_swapchain sw, struct pl_swapchain_frame *out)
         CAMetalLayer *layer = sw_layer(p);
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) {
-            // Common for hidden/occluded windows or nextDrawable timeout:
-            // benign, callers retry later.
+            // Common for hidden/occluded windows or timeout; benign.
             PL_DEBUG(sw, "CAMetalLayer returned no drawable");
         } else {
             [drawable retain]; // +1, stored in p->drawable on success
@@ -1159,8 +1091,7 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
     id<MTLCommandQueue> queue = mtl_queue(gpu);
     NSCondition *cond = sw_cond(p);
 
-    // Find a free pending slot for this presented frame. With depth <= 3 and
-    // reaping at every entry point this normally succeeds immediately.
+    // Find a free pending slot for this presented frame.
     struct mtl_sw_pending *slot = NULL;
     for (int i = 0; i < MTL_MAX_PENDING_FRAMES; i++) {
         if (!p->pending[i].in_use) {
@@ -1169,7 +1100,7 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
         }
     }
     if (!slot) {
-        // Extremely unlikely: wait for an outstanding frame and retry once.
+        // Wait for an outstanding frame and retry once.
         [cond lock];
         if (p->frames_in_flight > 0)
             [cond wait];
@@ -1194,23 +1125,18 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
 
     bool presented = false;
 
-    // Capture the generation containing this frame's pending work before
-    // flushing: if recovery discards that pending generation, the resource
-    // stamp may legitimately restore an older committed generation, so the
-    // discarded frame generation itself must be checked too.
+    // Capture the frame's generation before flush: recovery may discard its
+    // pending work and restore an older committed generation.
     struct pl_gpu_metal *gp = PL_PRIV(gpu);
     uint64_t frame_gen = 0;
     if (p->fbo)
         frame_gen = ((struct pl_tex_metal *) PL_PRIV(p->fbo))->last_gen;
 
-    // Flush any pending libplacebo work so all rendering command buffers are
-    // committed on `queue` before the present command buffer is committed.
+    // Flush pending libplacebo work before committing the present buffer.
     mtl_drain_callbacks(gpu);
     pl_gpu_flush(gpu);
 
-    // If flushing recovered from a command-buffer failure, the drawable's
-    // pending work may have been discarded or its generation failed. Never
-    // present stale/unrendered contents; release the frame safely instead.
+    // Never present stale contents if flush failed or discarded this frame.
     bool frame_failed = pl_gpu_is_failed(gpu);
     if (!frame_failed && frame_gen && metal_gen_failed(gp, frame_gen))
         frame_failed = true;
@@ -1260,8 +1186,8 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
             }];
 
             [cond lock];
-            // Keep the wrapped fbo alive until the handler completes; it will
-            // be destroyed on the render thread by reap_pending_frames().
+            // Keep the wrapped fbo alive until completion; reaped on the render
+            // thread by reap_pending_frames().
             slot->fbo = p->fbo;
             p->fbo = NULL;
             slot->completed = false;
@@ -1269,13 +1195,9 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
             p->frames_in_flight++;
             [cond unlock];
 
-            // Attach presentation feedback before presenting the drawable.
-            // The handler owns its own reference to the standalone feedback
-            // state (via the boxed token) and never touches the swapchain; it
-            // runs asynchronously on another thread and may execute after
-            // swapchain destruction. If the drawable is discarded and the
-            // handler block is released without running, the box's -dealloc
-            // releases that reference instead.
+            // Attach feedback before presenting; the handler owns its own
+            // reference and may run after swapchain destruction. If the
+            // drawable is discarded without running, the box releases it.
             if (p->feedback) {
                 struct mtl_present_feedback *fb = p->feedback;
                 uint64_t swap_seq = mtl_present_feedback_record_swap(fb);
@@ -1305,9 +1227,8 @@ static void mtl_sw_swap_buffers(pl_swapchain sw)
     p->submitted = false;
 
     if (presented) {
-        // Backpressure: never leave more than swapchain_depth presented frames
-        // outstanding. With depth == 1 this blocks until the just-presented
-        // frame completes, matching pl_swapchain_latency's contract.
+        // Keep at most swapchain_depth presented frames outstanding; depth 1
+        // blocks until this frame completes.
         [cond lock];
         while (p->frames_in_flight >= p->swapchain_depth)
             [cond wait];
@@ -1387,8 +1308,7 @@ static pl_swapchain create_swapchain(pl_gpu gpu,
     p->disable_10bit_sdr = params ? params->disable_10bit_sdr : false;
     p->alpha = p->alpha_bits > 0 ? PL_ALPHA_INDEPENDENT : PL_ALPHA_NONE;
 
-    // Default-safe: no automatic main-display probe. Callers pass explicit
-    // display_info (e.g. from pl_metal_probe_display()) for their layer.
+    // Default-safe: no automatic display probe; use caller-supplied info.
     if (params && params->display_info) {
         p->display_info = *params->display_info;
     } else {
@@ -1398,7 +1318,7 @@ static pl_swapchain create_swapchain(pl_gpu gpu,
     layer.device = dev;
     layer.framebufferOnly = NO; // allow blit/sample access off the drawable
     layer.displaySyncEnabled = YES;
-    // CAMetalLayer only accepts [2, 3] drawables; values outside throw.
+    // CAMetalLayer accepts only [2, 3] drawables; others throw.
     layer.maximumDrawableCount = (NSUInteger) PL_MAX(depth, 2);
 
     // Cache format support used by all colorspace hints.
@@ -1467,8 +1387,7 @@ pl_swapchain pl_metal_create_swapchain(pl_metal metal,
     return create_swapchain(metal->gpu, params, params->layer);
 }
 
-// Legacy/internal entry point kept for the existing Metal test harness and
-// gpu.h; behaves like pl_metal_create_swapchain() with default parameters.
+// Legacy/internal entry point for the test harness and gpu.h; uses defaults.
 pl_swapchain pl_metal_swapchain_create(pl_gpu gpu, void *layer_ptr)
 {
     static const struct pl_metal_swapchain_params defaults = {

@@ -60,8 +60,8 @@ void pl_swapchain_colorspace_hint(pl_swapchain sw, const struct pl_color_space *
     if (!impl->colorspace_hint)
         return;
 
-    // Preserve reset identity: NULL means "reset to the swapchain's preferred
-    // colorspace", which backends may implement differently from explicit sRGB.
+    // NULL resets to the backend's preferred colorspace, which may differ from
+    // an explicit sRGB request.
     if (!csp) {
         impl->colorspace_hint(sw, NULL);
         return;

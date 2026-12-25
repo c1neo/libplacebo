@@ -15,16 +15,13 @@
  * License along with libplacebo. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Metal GPU backend — classic MetalFX spatial upscaler (MTLFXSpatialScaler).
- * Encodes into the backend's pending command buffer, in order with the rest of
- * the libplacebo work; the caller commits/presents as usual.
- * MRC (no -fobjc-arc): objects are explicitly retained/released.
+/* MetalFX spatial upscaler (MTLFXSpatialScaler), encoded into the pending
+ * Metal command buffer. MRC (no -fobjc-arc): explicit retain/release.
  */
 
 #import <MetalFX/MetalFX.h>
 
-// Internal header (common.h defines PL_DEPRECATED_IN empty) before public
-// <libplacebo/metal.h>.
+// gpu.h defines PL_DEPRECATED_IN empty before the public header.
 #include "gpu.h"
 #include <libplacebo/metal.h>
 
@@ -56,13 +53,9 @@ static bool fmt_in_gpu(pl_gpu gpu, pl_fmt fmt)
     return false;
 }
 
-// Choose the classic MetalFX color processing mode from the target signal
-// color space. Perceptual: SDR non-linear signals (sRGB/gamma/BT.1886) and
-// PQ/HLG encoded in [0,1]. Linear: linear light limited to [0,1]. HDR:
-// extended-linear signals beyond [0,1] (scRGB, or linear with HDR luma
-// metadata), only for float outputs; HDR mode applies a reversible tone-map
-// round-trip, which slightly compresses values inside [0,1] and is undesirable
-// for PQ/HLG or clamped UNORM outputs.
+// Map signal color space to MetalFX color processing: HDR for extended-range
+// float output, linear for extended non-float or linear light, perceptual
+// otherwise (SDR non-linear and [0,1] PQ/HLG).
 static MTLFXSpatialScalerColorProcessingMode
 fx_color_mode(const struct pl_color_space *color, MTLPixelFormat output_pf)
 {
@@ -81,7 +74,7 @@ fx_color_mode(const struct pl_color_space *color, MTLPixelFormat output_pf)
     if (color->transfer == PL_COLOR_TRC_LINEAR)
         return MTLFXSpatialScalerColorProcessingModeLinear;
 
-    // SDR non-linear and PQ/HLG signals in [0,1]: pass through perceptually.
+    // SDR non-linear and [0,1] PQ/HLG: perceptual pass-through.
     return MTLFXSpatialScalerColorProcessingModePerceptual;
 }
 
