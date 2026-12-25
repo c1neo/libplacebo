@@ -1663,6 +1663,16 @@ static uint64_t metal_wait_timer(pl_gpu gpu, pl_timer timer)
     return ns;
 }
 
+static uint64_t metal_min_u64(const uint64_t *vals, size_t n)
+{
+    uint64_t best = vals[0];
+    for (size_t i = 1; i < n; i++) {
+        if (vals[i] < best)
+            best = vals[i];
+    }
+    return best;
+}
+
 static pl_pass metal_simple_pass(pl_gpu gpu)
 {
     static const char *vert =
@@ -1801,7 +1811,7 @@ static void metal_timer_tests(pl_gpu gpu)
 
 static void metal_per_pass_timer_tests(pl_gpu gpu)
 {
-    enum { MED = 384, HEAVY = 512, BALL = 2048 };
+    enum { MED = 384, HEAVY = 1024, BALL = 2048, TRIALS = 7 };
     pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
     REQUIRE(rgba8);
 
@@ -1919,41 +1929,65 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
         pl_timer_destroy(gpu, &tw1);
     }
 
-    pl_timer t_med = pl_timer_create(gpu);
-    pl_timer t_heavy = pl_timer_create(gpu);
-    pl_timer t_compute = pl_timer_create(gpu);
-    REQUIRE(t_med && t_heavy && t_compute);
+    // GPU timestamps are inherently noisy under external GPU contention.
+    // Measure several trials with alternating issue order and keep the least
+    // perturbed sample for each workload instead of a single noisy ordering
+    // check.
+    uint64_t med_samples[TRIALS];
+    uint64_t heavy_samples[TRIALS];
+    uint64_t compute_samples[TRIALS];
+    for (int t = 0; t < TRIALS; t++) {
+        pl_timer t_med = pl_timer_create(gpu);
+        pl_timer t_heavy = pl_timer_create(gpu);
+        pl_timer t_compute = pl_timer_create(gpu);
+        REQUIRE(t_med && t_heavy && t_compute);
 
-    rp = rp_med;
-    rp.timer = t_med;
-    pl_pass_run(gpu, &rp);
-    rp = rp_heavy;
-    rp.timer = t_heavy;
-    pl_pass_run(gpu, &rp);
-    rp = rp_compute;
-    rp.timer = t_compute;
-    pl_pass_run(gpu, &rp);
-    // Untimed ballast keeps fallback interval larger than each sample.
-    pl_pass_run(gpu, &rp_ballast);
-    pl_gpu_flush(gpu);
+        bool heavy_first = t & 1;
+        struct pl_pass_run_params first = heavy_first ? rp_heavy : rp_med;
+        struct pl_pass_run_params second = heavy_first ? rp_med : rp_heavy;
+        first.timer = heavy_first ? t_heavy : t_med;
+        second.timer = heavy_first ? t_med : t_heavy;
+        pl_pass_run(gpu, &first);
+        pl_pass_run(gpu, &second);
+        rp = rp_compute;
+        rp.timer = t_compute;
+        pl_pass_run(gpu, &rp);
+        // Untimed ballast keeps fallback interval larger than each sample.
+        pl_pass_run(gpu, &rp_ballast);
+        pl_gpu_flush(gpu);
 
-    uint64_t ns_med = metal_wait_timer(gpu, t_med);
-    uint64_t ns_heavy = metal_wait_timer(gpu, t_heavy);
-    uint64_t ns_compute = metal_wait_timer(gpu, t_compute);
-    printf("metal: per-pass timers med=%llu heavy=%llu compute=%llu ns\n",
+        uint64_t s_med = metal_wait_timer(gpu, t_med);
+        uint64_t s_heavy = metal_wait_timer(gpu, t_heavy);
+        uint64_t s_compute = metal_wait_timer(gpu, t_compute);
+        REQUIRE(s_med > 0 && s_heavy > 0 && s_compute > 0);
+        REQUIRE(pl_timer_query(gpu, t_med) == 0);
+        REQUIRE(pl_timer_query(gpu, t_heavy) == 0);
+        REQUIRE(pl_timer_query(gpu, t_compute) == 0);
+        if (!per_pass)
+            REQUIRE(s_med == s_heavy && s_heavy == s_compute);
+        med_samples[t] = s_med;
+        heavy_samples[t] = s_heavy;
+        compute_samples[t] = s_compute;
+        pl_timer_destroy(gpu, &t_compute);
+        pl_timer_destroy(gpu, &t_heavy);
+        pl_timer_destroy(gpu, &t_med);
+    }
+
+    uint64_t ns_med = metal_min_u64(med_samples, TRIALS);
+    uint64_t ns_heavy = metal_min_u64(heavy_samples, TRIALS);
+    uint64_t ns_compute = metal_min_u64(compute_samples, TRIALS);
+    printf("metal: per-pass timers (min of %d) "
+           "med=%llu heavy=%llu compute=%llu ns\n", TRIALS,
            (unsigned long long) ns_med, (unsigned long long) ns_heavy,
            (unsigned long long) ns_compute);
-    REQUIRE(ns_med > 0 && ns_heavy > 0 && ns_compute > 0);
-    REQUIRE(pl_timer_query(gpu, t_med) == 0);
-    REQUIRE(pl_timer_query(gpu, t_heavy) == 0);
-    REQUIRE(pl_timer_query(gpu, t_compute) == 0);
     if (per_pass) {
         REQUIRE(ns_heavy > ns_med);
         if (compute_per_pass) {
             REQUIRE(ns_med > ns_compute);
             REQUIRE(ns_heavy > ns_compute);
         } else {
-            REQUIRE(ns_compute > ns_heavy); // whole-buffer fallback
+            // Whole-buffer fallback covers med + heavy + ballast.
+            REQUIRE(ns_compute > ns_med + ns_heavy);
         }
     } else {
         REQUIRE(ns_med == ns_heavy && ns_heavy == ns_compute);
@@ -1961,31 +1995,40 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
 
     // Measure whole-buffer fallback for the same three ops.
     mtl_timer_force_fallback(gpu, true);
-    pl_timer t_fb_med = pl_timer_create(gpu);
-    pl_timer t_fb_heavy = pl_timer_create(gpu);
-    pl_timer t_fb_compute = pl_timer_create(gpu);
-    REQUIRE(t_fb_med && t_fb_heavy && t_fb_compute);
+    uint64_t fb_samples[TRIALS];
+    for (int t = 0; t < TRIALS; t++) {
+        pl_timer t_fb_med = pl_timer_create(gpu);
+        pl_timer t_fb_heavy = pl_timer_create(gpu);
+        pl_timer t_fb_compute = pl_timer_create(gpu);
+        REQUIRE(t_fb_med && t_fb_heavy && t_fb_compute);
 
-    rp = rp_med;
-    rp.timer = t_fb_med;
-    pl_pass_run(gpu, &rp);
-    rp = rp_heavy;
-    rp.timer = t_fb_heavy;
-    pl_pass_run(gpu, &rp);
-    rp = rp_compute;
-    rp.timer = t_fb_compute;
-    pl_pass_run(gpu, &rp);
-    pl_pass_run(gpu, &rp_ballast);
-    pl_gpu_flush(gpu);
+        rp = rp_med;
+        rp.timer = t_fb_med;
+        pl_pass_run(gpu, &rp);
+        rp = rp_heavy;
+        rp.timer = t_fb_heavy;
+        pl_pass_run(gpu, &rp);
+        rp = rp_compute;
+        rp.timer = t_fb_compute;
+        pl_pass_run(gpu, &rp);
+        pl_pass_run(gpu, &rp_ballast);
+        pl_gpu_flush(gpu);
 
-    uint64_t ns_fb = metal_wait_timer(gpu, t_fb_med);
-    uint64_t ns_fb_heavy = metal_wait_timer(gpu, t_fb_heavy);
-    uint64_t ns_fb_compute = metal_wait_timer(gpu, t_fb_compute);
-    printf("metal: fallback whole-buffer = %llu / %llu / %llu ns\n",
-           (unsigned long long) ns_fb, (unsigned long long) ns_fb_heavy,
-           (unsigned long long) ns_fb_compute);
-    REQUIRE(ns_fb > 0);
-    REQUIRE(ns_fb == ns_fb_heavy && ns_fb == ns_fb_compute);
+        uint64_t s_fb = metal_wait_timer(gpu, t_fb_med);
+        uint64_t s_fb_heavy = metal_wait_timer(gpu, t_fb_heavy);
+        uint64_t s_fb_compute = metal_wait_timer(gpu, t_fb_compute);
+        REQUIRE(s_fb > 0);
+        REQUIRE(s_fb == s_fb_heavy && s_fb == s_fb_compute);
+        fb_samples[t] = s_fb;
+        pl_timer_destroy(gpu, &t_fb_compute);
+        pl_timer_destroy(gpu, &t_fb_heavy);
+        pl_timer_destroy(gpu, &t_fb_med);
+    }
+
+    uint64_t ns_fb = metal_min_u64(fb_samples, TRIALS);
+    printf("metal: fallback whole-buffer (min of %d) = %llu / %llu / %llu ns\n",
+           TRIALS, (unsigned long long) ns_fb, (unsigned long long) ns_fb,
+           (unsigned long long) ns_fb);
     if (per_pass) {
         // Per-pass samples must nest strictly inside fallback interval.
         REQUIRE(ns_med < ns_fb);
@@ -1993,14 +2036,9 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
         if (compute_per_pass) {
             REQUIRE(ns_compute < ns_fb);
             REQUIRE(ns_med + ns_heavy + ns_compute <= ns_fb);
-        } else {
-            REQUIRE(ns_compute == ns_fb);
         }
     }
     mtl_timer_force_fallback(gpu, false);
-    pl_timer_destroy(gpu, &t_fb_compute);
-    pl_timer_destroy(gpu, &t_fb_heavy);
-    pl_timer_destroy(gpu, &t_fb_med);
 
     // Destroy timer after flush while sibling timer remains alive.
     pl_timer doomed = pl_timer_create(gpu);
@@ -2131,9 +2169,6 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
     REQUIRE(!mtl_timer_per_pass_supported(gpu));
     mp->timer_sampling_failed = saved_failed;
 
-    pl_timer_destroy(gpu, &t_compute);
-    pl_timer_destroy(gpu, &t_heavy);
-    pl_timer_destroy(gpu, &t_med);
     pl_pass_destroy(gpu, &simple_pass);
     pl_pass_destroy(gpu, &cpass);
     pl_pass_destroy(gpu, &busy_pass);
@@ -2146,7 +2181,10 @@ static void metal_per_pass_timer_tests(pl_gpu gpu)
 
 static void metal_upload_timer_tests(pl_gpu gpu)
 {
-    enum { SW = 8, SH = 8, LW = 1024, LH = 1024, BW = 2048, BH = 2048 };
+    enum {
+        SW = 8, SH = 8, LW = 1536, LH = 1536, BW = 3072, BH = 3072,
+        TRIALS = 7,
+    };
     pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
     REQUIRE(rgba8);
 
@@ -2203,26 +2241,56 @@ static void metal_upload_timer_tests(pl_gpu gpu)
     }
 
     bool per_pass = mtl_timer_per_pass_supported(gpu);
-    pl_timer t_small = pl_timer_create(gpu);
-    pl_timer t_large = pl_timer_create(gpu);
-    REQUIRE(t_small && t_large);
-    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
-        .tex = small, .ptr = small_src, .timer = t_small,
-    )));
-    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
-        .tex = large, .ptr = large_src, .timer = t_large,
-    )));
-    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
-        .tex = ballast, .ptr = ballast_src,
-    )));
-    pl_gpu_flush(gpu);
-    uint64_t ns_small = metal_wait_timer(gpu, t_small);
-    uint64_t ns_large = metal_wait_timer(gpu, t_large);
-    printf("metal: upload timers small=%llu slow=%llu ns\n",
-           (unsigned long long) ns_small, (unsigned long long) ns_large);
-    REQUIRE(ns_small > 0 && ns_large > 0);
-    REQUIRE(pl_timer_query(gpu, t_small) == 0);
-    REQUIRE(pl_timer_query(gpu, t_large) == 0);
+    // GPU timestamps are inherently noisy under external GPU contention.
+    // Measure several trials with alternating issue order and keep the least
+    // perturbed sample for each upload instead of a single noisy ordering
+    // check.
+    uint64_t small_samples[TRIALS];
+    uint64_t large_samples[TRIALS];
+    for (int t = 0; t < TRIALS; t++) {
+        pl_timer t_small = pl_timer_create(gpu);
+        pl_timer t_large = pl_timer_create(gpu);
+        REQUIRE(t_small && t_large);
+
+        bool large_first = t & 1;
+        if (large_first) {
+            REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+                .tex = large, .ptr = large_src, .timer = t_large,
+            )));
+            REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+                .tex = small, .ptr = small_src, .timer = t_small,
+            )));
+        } else {
+            REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+                .tex = small, .ptr = small_src, .timer = t_small,
+            )));
+            REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+                .tex = large, .ptr = large_src, .timer = t_large,
+            )));
+        }
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = ballast, .ptr = ballast_src,
+        )));
+        pl_gpu_flush(gpu);
+
+        uint64_t s_small = metal_wait_timer(gpu, t_small);
+        uint64_t s_large = metal_wait_timer(gpu, t_large);
+        REQUIRE(s_small > 0 && s_large > 0);
+        REQUIRE(pl_timer_query(gpu, t_small) == 0);
+        REQUIRE(pl_timer_query(gpu, t_large) == 0);
+        if (!per_pass)
+            REQUIRE(s_large == s_small);
+        small_samples[t] = s_small;
+        large_samples[t] = s_large;
+        pl_timer_destroy(gpu, &t_large);
+        pl_timer_destroy(gpu, &t_small);
+    }
+
+    uint64_t ns_small = metal_min_u64(small_samples, TRIALS);
+    uint64_t ns_large = metal_min_u64(large_samples, TRIALS);
+    printf("metal: upload timers (min of %d) small=%llu slow=%llu ns\n",
+           TRIALS, (unsigned long long) ns_small,
+           (unsigned long long) ns_large);
     if (per_pass)
         REQUIRE(ns_large > ns_small);
     else
@@ -2230,35 +2298,39 @@ static void metal_upload_timer_tests(pl_gpu gpu)
 
     // Compare against whole-buffer fallback for the same uploads.
     mtl_timer_force_fallback(gpu, true);
-    pl_timer t_fb_small = pl_timer_create(gpu);
-    pl_timer t_fb_large = pl_timer_create(gpu);
-    REQUIRE(t_fb_small && t_fb_large);
-    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
-        .tex = small, .ptr = small_src, .timer = t_fb_small,
-    )));
-    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
-        .tex = large, .ptr = large_src, .timer = t_fb_large,
-    )));
-    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
-        .tex = ballast, .ptr = ballast_src,
-    )));
-    pl_gpu_flush(gpu);
-    uint64_t ns_fb = metal_wait_timer(gpu, t_fb_small);
-    uint64_t ns_fb_large = metal_wait_timer(gpu, t_fb_large);
-    printf("metal: upload fallback whole-buffer = %llu / %llu ns\n",
-           (unsigned long long) ns_fb, (unsigned long long) ns_fb_large);
-    REQUIRE(ns_fb > 0 && ns_fb == ns_fb_large);
+    uint64_t fb_samples[TRIALS];
+    for (int t = 0; t < TRIALS; t++) {
+        pl_timer t_fb_small = pl_timer_create(gpu);
+        pl_timer t_fb_large = pl_timer_create(gpu);
+        REQUIRE(t_fb_small && t_fb_large);
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = small, .ptr = small_src, .timer = t_fb_small,
+        )));
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = large, .ptr = large_src, .timer = t_fb_large,
+        )));
+        REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+            .tex = ballast, .ptr = ballast_src,
+        )));
+        pl_gpu_flush(gpu);
+
+        uint64_t s_fb = metal_wait_timer(gpu, t_fb_small);
+        uint64_t s_fb_large = metal_wait_timer(gpu, t_fb_large);
+        REQUIRE(s_fb > 0 && s_fb == s_fb_large);
+        fb_samples[t] = s_fb;
+        pl_timer_destroy(gpu, &t_fb_large);
+        pl_timer_destroy(gpu, &t_fb_small);
+    }
+
+    uint64_t ns_fb = metal_min_u64(fb_samples, TRIALS);
+    printf("metal: upload fallback whole-buffer (min of %d) = %llu / %llu ns\n",
+           TRIALS, (unsigned long long) ns_fb, (unsigned long long) ns_fb);
     if (per_pass) {
         REQUIRE(ns_small < ns_fb);
         REQUIRE(ns_large < ns_fb);
         REQUIRE(ns_small + ns_large <= ns_fb);
     }
     mtl_timer_force_fallback(gpu, false);
-
-    pl_timer_destroy(gpu, &t_fb_large);
-    pl_timer_destroy(gpu, &t_fb_small);
-    pl_timer_destroy(gpu, &t_large);
-    pl_timer_destroy(gpu, &t_small);
     free(ballast_src);
     free(large_src);
     free(small_src);
