@@ -136,6 +136,12 @@ struct pl_gpu_metal {
     size_t num_cb_states;
     size_t cap_cb_states;
 
+    // Count of recoverable command-buffer errors reported, and the value
+    // already consumed by pl_metal_recover_ex() or pl_metal_take_recovery().
+    // Protected by the GPU lock.
+    uint64_t recover_errors;
+    uint64_t recover_consumed;
+
     // Ring of recent failed/discarded generations; `last_committed_failed`
     // covers the latest commit. Live resources are stamped with MTL_FAILED_GEN
     // so ring eviction cannot make a failed resource look valid.
@@ -354,7 +360,14 @@ enum mtl_wait_result metal_wait_gen_ex(struct pl_gpu_metal *p, uint64_t gen,
 bool    metal_gen_failed(const struct pl_gpu_metal *p, uint64_t gen);
 bool    metal_gen_tracked(const struct pl_gpu_metal *p, uint64_t gen);
 bool    metal_resource_busy(struct pl_gpu_metal *p, uint64_t last_gen);
+enum mtl_recovery_status {
+    MTL_RECOVERY_NONE = 0,
+    MTL_RECOVERY_RECOVERED,
+    MTL_RECOVERY_FAILED,
+};
 bool    mtl_gpu_recover(pl_gpu gpu);
+bool    mtl_gpu_recover_ex(pl_gpu gpu, bool *recovered);
+enum mtl_recovery_status mtl_gpu_take_recovery(pl_gpu gpu);
 void    mtl_wait_all_committed(struct pl_gpu_metal *p);
 
 // Live-resource list helpers (gpu_tex.m).

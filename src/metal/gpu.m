@@ -752,6 +752,7 @@ static void mtl_report_cb_error(struct pl_gpu_metal *p, uint64_t gen,
         pl_err(p->log, "Metal: unrecoverable command-buffer/device failure");
         mtl_mark_failed(p);
     } else {
+        p->recover_errors++;
         pl_warn(p->log, "Metal: command-buffer failure is recoverable");
     }
 }
@@ -1484,9 +1485,11 @@ void mtl_gpu_flush(pl_gpu gpu)
     mtl_upload_memory_trim(p, false);
 }
 
-bool mtl_gpu_recover(pl_gpu gpu)
+bool mtl_gpu_recover_ex(pl_gpu gpu, bool *recovered)
 {
     struct pl_gpu_metal *p = PL_PRIV(gpu);
+    if (recovered)
+        *recovered = false;
     mtl_gpu_lock(p);
     bool outer = p->lock_depth == 1;
     bool ret = false;
@@ -1496,6 +1499,41 @@ bool mtl_gpu_recover(pl_gpu gpu)
             mtl_wait_all_committed(p);
             ret = !metal_is_failed(p);
         }
+        if (recovered) {
+            *recovered = p->recover_errors != p->recover_consumed;
+            p->recover_consumed = p->recover_errors;
+        }
+    }
+    mtl_gpu_unlock(p);
+    if (outer)
+        mtl_callbacks_pump(gpu);
+    return ret;
+}
+
+bool mtl_gpu_recover(pl_gpu gpu)
+{
+    return mtl_gpu_recover_ex(gpu, NULL);
+}
+
+enum mtl_recovery_status mtl_gpu_take_recovery(pl_gpu gpu)
+{
+    struct pl_gpu_metal *p = PL_PRIV(gpu);
+    mtl_gpu_lock(p);
+    bool outer = p->lock_depth == 1;
+    enum mtl_recovery_status ret = MTL_RECOVERY_NONE;
+    if (p->destroying) {
+        ret = MTL_RECOVERY_FAILED;
+    } else {
+        mtl_process_cb_errors(p);
+        mtl_check_failed(p);
+        bool recovered = p->recover_errors != p->recover_consumed;
+        if (metal_is_failed(p)) {
+            ret = MTL_RECOVERY_FAILED;
+        } else if (recovered) {
+            ret = MTL_RECOVERY_RECOVERED;
+        }
+        if (recovered)
+            p->recover_consumed = p->recover_errors;
     }
     mtl_gpu_unlock(p);
     if (outer)

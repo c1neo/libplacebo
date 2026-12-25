@@ -5175,6 +5175,11 @@ struct metal_hook_ctx {
     bool publish_success;
 };
 
+static void metal_wait_count_hook(struct pl_gpu_metal *p, void *priv)
+{
+    (*(int *) priv)++;
+}
+
 static void metal_publish_hook(struct pl_gpu_metal *p, void *priv)
 {
     struct metal_hook_ctx *ctx = priv;
@@ -5302,6 +5307,16 @@ static void metal_error_recovery_tests(pl_log log)
         .timer = timer,
     };
 
+    // No recovery is reported while the GPU is healthy, and the existing
+    // entry point does not consume pending recovery status.
+    bool recovered = true;
+    REQUIRE(pl_metal_recover_ex(m, &recovered));
+    REQUIRE(!recovered);
+    REQUIRE(pl_metal_take_recovery(m) == PL_METAL_RECOVERY_NONE);
+    REQUIRE(pl_metal_recover(m));
+    REQUIRE(pl_metal_recover_ex(m, &recovered));
+    REQUIRE(!recovered);
+
     // Async recoverable error covers pass, upload callback, and copy.
     struct metal_cb_ctx cb = { 0 };
     mtl_test_inject_cb_error(p, 1);
@@ -5314,7 +5329,12 @@ static void metal_error_recovery_tests(pl_log log)
     pl_gpu_flush(gpu);
     REQUIRE(cb.count == 0);
 
+    // pl_metal_recover() waits/reconciles but leaves pending status intact.
     REQUIRE(pl_metal_recover(m));
+    REQUIRE(pl_metal_take_recovery(m) == PL_METAL_RECOVERY_RECOVERED);
+    REQUIRE(pl_metal_take_recovery(m) == PL_METAL_RECOVERY_NONE);
+    REQUIRE(pl_metal_recover_ex(m, &recovered));
+    REQUIRE(!recovered);
     REQUIRE(!pl_gpu_is_failed(gpu));
     pl_gpu_finish(gpu);
     // Failed command buffer still runs callback cleanup but no timer sample.
@@ -5363,6 +5383,12 @@ static void metal_error_recovery_tests(pl_log log)
     pl_pass_run(gpu, &rp);
     pl_gpu_finish(gpu);
     REQUIRE(!pl_gpu_is_failed(gpu));
+    REQUIRE(pl_metal_recover(m));
+    REQUIRE(pl_metal_recover_ex(m, &recovered));
+    REQUIRE(recovered);
+    REQUIRE(pl_metal_recover_ex(m, &recovered));
+    REQUIRE(!recovered);
+    REQUIRE(pl_metal_take_recovery(m) == PL_METAL_RECOVERY_NONE);
     REQUIRE(pl_timer_query(gpu, timer) == 0);
     REQUIRE(!pl_tex_download(gpu, pl_tex_transfer_params(
         .tex = tex, .ptr = out)));
@@ -5413,6 +5439,12 @@ static void metal_error_recovery_tests(pl_log log)
     REQUIRE(!pl_gpu_is_failed(gpu));
 
     mtl_test_publish_deferred_cb_error(p);
+    int wait_calls = 0;
+    mtl_test_set_wait_hook(p, metal_wait_count_hook, &wait_calls);
+    REQUIRE(pl_metal_take_recovery(m) == PL_METAL_RECOVERY_RECOVERED);
+    REQUIRE(wait_calls == 0);
+    REQUIRE(pl_metal_take_recovery(m) == PL_METAL_RECOVERY_NONE);
+    mtl_test_set_wait_hook(p, NULL, NULL);
     REQUIRE(pl_metal_recover(m));
     REQUIRE(!pl_gpu_is_failed(gpu));
     REQUIRE(!pl_tex_poll(gpu, tex_race, 0));
@@ -5747,6 +5779,10 @@ static void metal_error_recovery_tests(pl_log log)
         pl_pass_run(gpu, &lr);
         pl_gpu_finish(gpu);
         REQUIRE(!pl_gpu_is_failed(gpu));
+        REQUIRE(pl_metal_recover_ex(m, &recovered));
+        REQUIRE(recovered);
+        REQUIRE(pl_metal_recover_ex(m, &recovered));
+        REQUIRE(!recovered);
     }
     REQUIRE(p->num_failed_gens <= MTL_FAILED_GEN_RING);
     REQUIRE(p->num_failed_gens == MTL_FAILED_GEN_RING);
@@ -5820,11 +5856,24 @@ static void metal_error_recovery_tests(pl_log log)
         .renderable = true, .blit_dst = true, .host_readable = true,
     ));
     REQUIRE(btex);
+    // First reconcile a recoverable error without consuming its status.
+    mtl_test_inject_cb_error(bp, 1);
+    pl_tex_clear(bgpu, btex, (float[4]) { 0.0f, 1.0f, 0.0f, 1.0f });
+    pl_gpu_finish(bgpu);
+    REQUIRE(!pl_gpu_is_failed(bgpu));
+
     mtl_test_inject_device_error(bp);
     pl_tex_clear(bgpu, btex, (float[4]) { 1.0f, 0.0f, 0.0f, 1.0f });
     pl_gpu_flush(bgpu);
+    bool brecovered = true;
+    // Unrecoverable failure keeps pending status untouched for later query.
     REQUIRE(!pl_metal_recover(bad));
     REQUIRE(pl_gpu_is_failed(bgpu));
+    // Pending recoverable status must not mask unrecoverable FAILED.
+    REQUIRE(pl_metal_take_recovery(bad) == PL_METAL_RECOVERY_FAILED);
+    REQUIRE(pl_metal_take_recovery(bad) == PL_METAL_RECOVERY_FAILED);
+    REQUIRE(!pl_metal_recover_ex(bad, &brecovered));
+    REQUIRE(!brecovered);
     REQUIRE(!pl_metal_recover(bad));
     REQUIRE(pl_gpu_is_failed(bgpu));
     uint8_t badpx[4 * 4 * 4] = { 0 };

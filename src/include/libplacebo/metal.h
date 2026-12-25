@@ -103,6 +103,30 @@ PL_API bool pl_metal_probe_display(uint32_t display_id,
 // failed or was discarded.
 PL_API bool pl_metal_recover(pl_metal metal);
 
+// Like pl_metal_recover(), but if `recovered` is non-NULL, sets it to true if
+// any recoverable command-buffer error was observed since the previous status
+// query (pl_metal_recover_ex() with non-NULL `recovered`, or
+// pl_metal_take_recovery()), whether it was reconciled automatically at a
+// command-buffer boundary or during this call. The pending recovery status is
+// consumed by a query using `recovered`, even if the query returns false due
+// to an unrecoverable failure, so a subsequent query reports only later
+// errors. pl_metal_recover() leaves the status untouched.
+PL_API bool pl_metal_recover_ex(pl_metal metal, bool *recovered);
+
+enum pl_metal_recovery_status {
+    PL_METAL_RECOVERY_NONE = 0, // no recoverable error, GPU usable
+    PL_METAL_RECOVERY_RECOVERED, // recoverable error(s) reconciled
+    PL_METAL_RECOVERY_FAILED,   // unrecoverable GPU failure
+};
+
+// Non-blocking status query and consume for recoverable command-buffer
+// errors. Reconciles completion-handler errors at the current boundary (without
+// waiting for in-flight GPU work) and reports whether real recoverable errors
+// were observed since the previous status query, or whether the GPU is
+// terminally failed. Each query consumes the pending recovered status,
+// including a query that reports FAILED; FAILED stays sticky and takes
+// precedence over RECOVERED.
+PL_API enum pl_metal_recovery_status pl_metal_take_recovery(pl_metal metal);
 
 struct pl_metal_swapchain_params {
     // CAMetalLayer to present onto (bridged to void *). Required.

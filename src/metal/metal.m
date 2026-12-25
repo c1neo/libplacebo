@@ -117,9 +117,30 @@ void pl_metal_destroy(pl_metal *pmetal)
 
 bool pl_metal_recover(pl_metal metal)
 {
+    return pl_metal_recover_ex(metal, NULL);
+}
+
+bool pl_metal_recover_ex(pl_metal metal, bool *recovered)
+{
+    if (recovered)
+        *recovered = false;
     if (!metal || !metal->gpu)
         return false;
-    return mtl_gpu_recover(metal->gpu);
+    return mtl_gpu_recover_ex(metal->gpu, recovered);
+}
+
+enum pl_metal_recovery_status pl_metal_take_recovery(pl_metal metal)
+{
+    if (!metal || !metal->gpu)
+        return PL_METAL_RECOVERY_FAILED;
+    switch (mtl_gpu_take_recovery(metal->gpu)) {
+    case MTL_RECOVERY_RECOVERED:
+        return PL_METAL_RECOVERY_RECOVERED;
+    case MTL_RECOVERY_FAILED:
+        return PL_METAL_RECOVERY_FAILED;
+    default:
+        return PL_METAL_RECOVERY_NONE;
+    }
 }
 
 pl_metal pl_metal_get(pl_gpu gpu)
