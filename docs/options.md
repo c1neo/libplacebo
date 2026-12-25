@@ -359,9 +359,11 @@ Setting this to `0.0` (or a negative value) disables this functionality.
 
 ### `allow_delayed_peak=<yes|no>`
 
-Allows the peak detection result to be delayed by up to a single frame, which
-can sometimes improve thoughput, at the cost of introducing the possibility of
-1-frame flickers on transitions. Defaults to `no`.
+Allows the peak detection result to be delayed by a frame (or more under GPU
+pressure), which can avoid a per-frame host wait on GPU readback on backends
+that support non-blocking buffer polling, at the cost of introducing the
+possibility of transient flickers on scene changes. Backends without
+non-blocking buffer polling may still block internally. Defaults to `no`.
 
 ## Color mapping
 

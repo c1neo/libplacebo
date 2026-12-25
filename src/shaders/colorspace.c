@@ -1180,6 +1180,21 @@ static const struct pl_buffer_var peak_buf_vars[] = {
 #undef VAR
 };
 
+// Number of peak detection SSBOs kept in the ring. Having more than one
+// lets the current frame write into a clean buffer while older frames'
+// results are still in flight, so reading back results does not require
+// waiting for the GPU to finish. Sized to cover typical swapchain/frame
+// queue depths without ever having to stall.
+enum { PEAK_RING_SLOTS = 4 };
+
+struct peak_slot {
+    pl_buf buf;         // SSBO written by the peak detection shader
+    pl_buf readback;    // fallback host-readable copy destination
+    uint64_t seq;       // monotonically increasing frame sequence number
+    bool pending;       // reserved for a frame; result not yet consumed
+    bool copying;       // fallback: copy buf -> readback has been enqueued
+};
+
 struct sh_color_map_obj {
     // Tone map state
     struct {
@@ -1196,8 +1211,11 @@ struct sh_color_map_obj {
     // Peak detection state
     struct {
         struct pl_peak_detect_params params;    // currently active parameters
-        pl_buf buf;                             // pending peak detection buffer
-        pl_buf readback;                        // readback buffer (fallback)
+        struct peak_slot slots[PEAK_RING_SLOTS];
+        pl_buf zero_buf;                        // fallback zeroing source
+        struct peak_slot *active;               // slot bound to current frame
+        uint64_t next_seq;                      // next sequence number
+        bool fallback;                          // use readback copy path
         float avg_pq;                           // current (smoothed) values
         float max_pq;
         float scene_avg_pq;                     // scene average light level
@@ -1227,8 +1245,11 @@ static void sh_color_map_uninit(pl_gpu gpu, void *ptr)
     struct sh_color_map_obj *obj = ptr;
     pl_shader_obj_destroy(&obj->tone.lut);
     pl_shader_obj_destroy(&obj->gamut.lut);
-    pl_buf_destroy(gpu, &obj->peak.buf);
-    pl_buf_destroy(gpu, &obj->peak.readback);
+    for (int i = 0; i < PEAK_RING_SLOTS; i++) {
+        pl_buf_destroy(gpu, &obj->peak.slots[i].buf);
+        pl_buf_destroy(gpu, &obj->peak.slots[i].readback);
+    }
+    pl_buf_destroy(gpu, &obj->peak.zero_buf);
     memset(obj, 0, sizeof(*obj));
 }
 
@@ -1287,66 +1308,32 @@ static float measure_peak(const struct peak_buf_data *data, float percentile,
     pl_unreachable();
 }
 
-// if `force` is true, ensures the buffer is read, even if `allow_delayed`
-static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force)
+static void apply_peak_data(struct sh_color_map_obj *obj,
+                            const struct peak_buf_data *data)
 {
     const struct pl_peak_detect_params *params = &obj->peak.params;
-    if (!obj->peak.buf)
-        return;
-
-    if (!force && params->allow_delayed && pl_buf_poll(gpu, obj->peak.buf, 0))
-        return; // buffer not ready yet
-
-    bool ok;
-    struct peak_buf_data data = {0};
-    if (obj->peak.readback) {
-        pl_buf_copy(gpu, obj->peak.readback, 0, obj->peak.buf, 0, sizeof(data));
-        ok = pl_buf_read(gpu, obj->peak.readback, 0, &data, sizeof(data));
-    } else {
-        ok = pl_buf_read(gpu, obj->peak.buf, 0, &data, sizeof(data));
-    }
-    if (ok && data.frame_wg_count[0] > 0) {
-        // Peak detection completed successfully
-        pl_buf_destroy(gpu, &obj->peak.buf);
-    } else {
-        // No data read? Possibly this peak obj has not been executed yet
-        if (!ok) {
-            PL_ERR(gpu, "Failed reading peak detection buffer!");
-        } else if (params->allow_delayed) {
-            PL_TRACE(gpu, "Peak detection buffer not yet ready, ignoring..");
-        } else {
-            PL_WARN(gpu, "Peak detection usage error: attempted detecting peak "
-                    "and using detected peak in the same shader program, "
-                    "but `params->allow_delayed` is false! Ignoring, but "
-                    "expect incorrect output.");
-        }
-        if (force || !ok)
-            pl_buf_destroy(gpu, &obj->peak.buf);
-        return;
-    }
-
     uint64_t frame_sum_pq = 0u, frame_sum_lin = 0u,
              frame_wg_count = 0u, frame_wg_active = 0u;
     unsigned frame_max_rgb = 0u;
     for (int k = 0; k < SLICES; k++) {
-        frame_sum_pq    += data.frame_sum_pq[k];
-        frame_sum_lin   += data.frame_sum_lin[k];
-        frame_max_rgb    = PL_MAX(frame_max_rgb, data.frame_max_rgb[k]);
-        frame_wg_count  += data.frame_wg_count[k];
-        frame_wg_active += data.frame_wg_active[k];
+        frame_sum_pq    += data->frame_sum_pq[k];
+        frame_sum_lin   += data->frame_sum_lin[k];
+        frame_max_rgb    = PL_MAX(frame_max_rgb, data->frame_max_rgb[k]);
+        frame_wg_count  += data->frame_wg_count[k];
+        frame_wg_active += data->frame_wg_active[k];
     }
     float avg_pq, max_pq, scene_avg_pq, scene_max_pq, max_y_pq;
     if (frame_wg_active) {
-        unsigned frame_max_y = data.frame_max_pq[0];
+        unsigned frame_max_y = data->frame_max_pq[0];
         for (int k = 1; k < SLICES; k++)
-            frame_max_y = PL_MAX(frame_max_y, data.frame_max_pq[k]);
+            frame_max_y = PL_MAX(frame_max_y, data->frame_max_pq[k]);
         max_y_pq = (float) frame_max_y / PQ_MAX;
         scene_avg_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 10000.0f *
                                       frame_sum_lin / (frame_wg_active * (float) LIN_MAX));
         avg_pq = (float) frame_sum_pq / (frame_wg_active * PQ_MAX);
         max_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 10000.0f *
                                 frame_max_rgb / (float) LIN_MAX);
-        max_pq = measure_peak(&data, params->percentile, max_pq);
+        max_pq = measure_peak(data, params->percentile, max_pq);
         scene_max_pq = max_pq;
     } else {
         // Solid black frame
@@ -1401,6 +1388,217 @@ static void update_peak_buf(pl_gpu gpu, struct sh_color_map_obj *obj, bool force
     }
 }
 
+static struct peak_slot *oldest_pending_slot(struct sh_color_map_obj *obj,
+                                             const struct peak_slot *exclude)
+{
+    struct peak_slot *best = NULL;
+    for (int i = 0; i < PEAK_RING_SLOTS; i++) {
+        struct peak_slot *slot = &obj->peak.slots[i];
+        if (!slot->pending || slot == exclude)
+            continue;
+        if (!best || slot->seq < best->seq)
+            best = slot;
+    }
+    return best;
+}
+
+static struct peak_slot *free_peak_slot(struct sh_color_map_obj *obj)
+{
+    for (int i = 0; i < PEAK_RING_SLOTS; i++) {
+        if (!obj->peak.slots[i].pending)
+            return &obj->peak.slots[i];
+    }
+    return NULL;
+}
+
+static void release_peak_slot(struct sh_color_map_obj *obj,
+                              struct peak_slot *slot)
+{
+    if (obj->peak.active == slot)
+        obj->peak.active = NULL;
+    slot->seq = 0;
+    slot->pending = false;
+    slot->copying = false;
+}
+
+static void destroy_peak_slot(pl_gpu gpu, struct sh_color_map_obj *obj,
+                              struct peak_slot *slot)
+{
+    pl_buf_destroy(gpu, &slot->buf);
+    pl_buf_destroy(gpu, &slot->readback);
+    release_peak_slot(obj, slot);
+}
+
+static bool read_peak_data_blocking(pl_gpu gpu, struct peak_slot *slot,
+                                    struct peak_buf_data *data)
+{
+    *data = (struct peak_buf_data){0};
+    if (slot->readback) {
+        // Always re-copy so a previous read that was discarded as empty does
+        // not leave a stale copy to be read again later.
+        pl_buf_copy(gpu, slot->readback, 0, slot->buf, 0, sizeof(*data));
+        slot->copying = false;
+        return pl_buf_read(gpu, slot->readback, 0, data, sizeof(*data));
+    }
+    return pl_buf_read(gpu, slot->buf, 0, data, sizeof(*data));
+}
+
+// Non-blocking readback: consume any completed pending results in
+// chronological order. Stops at the first slot still in flight so that the
+// smoothing filter sees frames in the right order.
+static void poll_peak_bufs(pl_gpu gpu, struct sh_color_map_obj *obj,
+                           const struct peak_slot *exclude)
+{
+    for (;;) {
+        struct peak_slot *slot = oldest_pending_slot(obj, exclude);
+        if (!slot)
+            return;
+
+        if (slot->readback && !slot->copying) {
+            // The frame's compute pass has already been dispatched, so this
+            // copy is ordered after it on the GPU queue.
+            pl_buf_copy(gpu, slot->readback, 0, slot->buf, 0,
+                        sizeof(struct peak_buf_data));
+            slot->copying = true;
+            // Check completion on a later call instead of forcing the
+            // current batch to be submitted right now.
+            return;
+        }
+
+        pl_buf src = slot->readback ? slot->readback : slot->buf;
+        if (pl_buf_poll(gpu, src, 0))
+            return; // still in flight; try again later
+
+        struct peak_buf_data data = {0};
+        bool ok = pl_buf_read(gpu, src, 0, &data, sizeof(data));
+        if (!ok) {
+            PL_ERR(gpu, "Failed reading peak detection buffer!");
+            destroy_peak_slot(gpu, obj, slot);
+            continue;
+        }
+        if (data.frame_wg_count[0] > 0) {
+            apply_peak_data(obj, &data);
+            release_peak_slot(obj, slot);
+        } else {
+            PL_TRACE(gpu, "Peak detection buffer not yet ready, ignoring..");
+            release_peak_slot(obj, slot);
+        }
+    }
+}
+
+// Blocking readback: consume pending results synchronously in chronological
+// order. Used to preserve strict (!allow_delayed) current-frame semantics and
+// as a fallback when the ring is exhausted.
+static void consume_peak_bufs_blocking(pl_gpu gpu,
+                                       struct sh_color_map_obj *obj,
+                                       bool preserve_active_empty)
+{
+    const struct pl_peak_detect_params *params = &obj->peak.params;
+    for (;;) {
+        struct peak_slot *slot = oldest_pending_slot(obj, NULL);
+        if (!slot)
+            return;
+
+        struct peak_buf_data data = {0};
+        bool ok = read_peak_data_blocking(gpu, slot, &data);
+        if (ok && data.frame_wg_count[0] > 0) {
+            apply_peak_data(obj, &data);
+            release_peak_slot(obj, slot);
+            continue;
+        }
+        if (!ok) {
+            PL_ERR(gpu, "Failed reading peak detection buffer!");
+            destroy_peak_slot(gpu, obj, slot);
+            continue;
+        }
+        if (preserve_active_empty && slot == obj->peak.active) {
+            // Keep the slot pending so a later frame can pick up the result
+            // if the shader ends up being dispatched after all.
+            PL_WARN(gpu, "Peak detection usage error: attempted detecting peak "
+                    "and using detected peak in the same shader program, "
+                    "but `params->allow_delayed` is false! Ignoring, but "
+                    "expect incorrect output.");
+            return;
+        }
+        if (params->allow_delayed) {
+            PL_TRACE(gpu, "Peak detection buffer not yet ready, ignoring..");
+        } else {
+            PL_WARN(gpu, "Peak detection usage error: attempted detecting peak "
+                    "and using detected peak in the same shader program, "
+                    "but `params->allow_delayed` is false! Ignoring, but "
+                    "expect incorrect output.");
+        }
+        release_peak_slot(obj, slot);
+    }
+}
+
+static bool ensure_peak_slot(pl_shader sh, pl_gpu gpu,
+                             struct sh_color_map_obj *obj,
+                             struct peak_slot *slot)
+{
+    static const struct peak_buf_data zero = {0};
+
+    if (!slot->buf) {
+        if (!obj->peak.fallback) {
+            slot->buf = pl_buf_create(gpu, pl_buf_params(
+                .size           = sizeof(struct peak_buf_data),
+                .memory_type    = PL_BUF_MEM_DEVICE,
+                .host_readable  = true,
+                .host_writable  = true,
+                .storable       = true,
+                .initial_data   = &zero,
+            ));
+            if (!slot->buf) {
+                PL_WARN(sh, "Failed creating host-readable peak detection SSBO, "
+                        "retrying with fallback buffer");
+                obj->peak.fallback = true;
+            }
+        }
+        if (obj->peak.fallback) {
+            if (!obj->peak.zero_buf) {
+                obj->peak.zero_buf = pl_buf_create(gpu, pl_buf_params(
+                    .size           = sizeof(struct peak_buf_data),
+                    .host_readable  = true,
+                    .initial_data   = &zero,
+                ));
+                if (!obj->peak.zero_buf) {
+                    SH_FAIL(sh, "Failed creating peak detection zero buffer!");
+                    return false;
+                }
+            }
+            if (!slot->readback) {
+                slot->readback = pl_buf_create(gpu, pl_buf_params(
+                    .size           = sizeof(struct peak_buf_data),
+                    .host_readable  = true,
+                ));
+                if (!slot->readback) {
+                    SH_FAIL(sh, "Failed creating peak detection readback buffer!");
+                    return false;
+                }
+            }
+            slot->buf = pl_buf_create(gpu, pl_buf_params(
+                .size           = sizeof(struct peak_buf_data),
+                .storable       = true,
+                .initial_data   = &zero,
+            ));
+            if (!slot->buf) {
+                SH_FAIL(sh, "Failed creating peak detection SSBO!");
+                return false;
+            }
+        }
+    }
+
+    // Reset the SSBO atomics to zero before the compute shader runs. The
+    // slot is idle here, so this does not wait on the GPU.
+    if (slot->readback) {
+        pl_buf_copy(gpu, slot->buf, 0, obj->peak.zero_buf, 0,
+                    sizeof(struct peak_buf_data));
+    } else {
+        pl_buf_write(gpu, slot->buf, 0, &zero, sizeof(zero));
+    }
+    return true;
+}
+
 bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
                            pl_shader_obj *state,
                            const struct pl_peak_detect_params *params)
@@ -1436,48 +1634,40 @@ bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
         return false;
 
     if (peak_detect_params_eq(&obj->peak.params, params)) {
-        update_peak_buf(gpu, obj, true); // prevent over-writing previous frame
+        // The previously active slot belongs to an older frame now.
+        obj->peak.active = NULL;
+        if (params->allow_delayed) {
+            // Reap any completed previous results without blocking; if the
+            // ring is full, fall back to a blocking read of the oldest slot.
+            poll_peak_bufs(gpu, obj, NULL);
+            if (!free_peak_slot(obj))
+                consume_peak_bufs_blocking(gpu, obj, false);
+        } else {
+            // Strict current-frame semantics: finish pending previous
+            // measurements before binding a new SSBO.
+            consume_peak_bufs_blocking(gpu, obj, false);
+        }
     } else {
         pl_reset_detected_peak(*state);
     }
 
-    pl_assert(!obj->peak.buf);
-    static const struct peak_buf_data zero = {0};
-
-retry_ssbo:
-    if (obj->peak.readback) {
-        obj->peak.buf = pl_buf_create(gpu, pl_buf_params(
-            .size           = sizeof(struct peak_buf_data),
-            .storable       = true,
-            .initial_data   = &zero,
-        ));
-    } else {
-        obj->peak.buf = pl_buf_create(gpu, pl_buf_params(
-            .size           = sizeof(struct peak_buf_data),
-            .memory_type    = PL_BUF_MEM_DEVICE,
-            .host_readable  = true,
-            .storable       = true,
-            .initial_data   = &zero,
-        ));
+    struct peak_slot *slot = free_peak_slot(obj);
+    if (!slot) {
+        consume_peak_bufs_blocking(gpu, obj, false);
+        slot = free_peak_slot(obj);
     }
-
-    if (!obj->peak.buf && !obj->peak.readback) {
-        PL_WARN(sh, "Failed creating host-readable peak detection SSBO, "
-                "retrying with fallback buffer");
-        obj->peak.readback = pl_buf_create(gpu, pl_buf_params(
-            .size           = sizeof(struct peak_buf_data),
-            .host_readable  = true,
-        ));
-        if (obj->peak.readback)
-            goto retry_ssbo;
-    }
-
-    if (!obj->peak.buf) {
-        SH_FAIL(sh, "Failed creating peak detection SSBO!");
+    if (!slot) {
+        SH_FAIL(sh, "Failed acquiring peak detection buffer!");
         return false;
     }
+    if (!ensure_peak_slot(sh, gpu, obj, slot))
+        return false;
 
     obj->peak.params = *params;
+    slot->pending = true;
+    slot->copying = false;
+    slot->seq = ++obj->peak.next_seq;
+    obj->peak.active = slot;
 
     sh_desc(sh, (struct pl_shader_desc) {
         .desc = {
@@ -1485,7 +1675,7 @@ retry_ssbo:
             .type   = PL_DESC_BUF_STORAGE,
             .access = PL_DESC_ACCESS_READWRITE,
         },
-        .binding.object  = obj->peak.buf,
+        .binding.object  = slot->buf,
         .buffer_vars     = (struct pl_buffer_var *) peak_buf_vars,
         .num_buffer_vars = PL_ARRAY_SIZE(peak_buf_vars),
     });
@@ -1632,7 +1822,14 @@ bool pl_get_detected_hdr_metadata(const pl_shader_obj state,
     if (!obj)
         return false;
 
-    update_peak_buf(state->gpu, obj, false);
+    if (obj->peak.params.allow_delayed) {
+        // Never touch the current frame's slot here; only older frames can be
+        // known to have been dispatched already.
+        poll_peak_bufs(state->gpu, obj, obj->peak.active);
+    } else {
+        // Strict semantics: read the current frame's result synchronously.
+        consume_peak_bufs_blocking(state->gpu, obj, true);
+    }
     if (!obj->peak.avg_pq)
         return false;
 
@@ -1659,10 +1856,29 @@ void pl_reset_detected_peak(pl_shader_obj state)
     if (!obj)
         return;
 
-    pl_buf readback = obj->peak.readback;
-    pl_buf_destroy(state->gpu, &obj->peak.buf);
-    memset(&obj->peak, 0, sizeof(obj->peak));
-    obj->peak.readback = readback;
+    pl_gpu gpu = state->gpu;
+    for (int i = 0; i < PEAK_RING_SLOTS; i++) {
+        struct peak_slot *slot = &obj->peak.slots[i];
+        // Idle slot buffers are kept allocated to avoid per-reset churn;
+        // buffers with in-flight writes are retired so stale results are
+        // never consumed later.
+        if (slot->pending) {
+            pl_buf_destroy(gpu, &slot->buf);
+            pl_buf_destroy(gpu, &slot->readback);
+            *slot = (struct peak_slot){0};
+        } else {
+            slot->seq = 0;
+            slot->copying = false;
+        }
+    }
+    obj->peak.params = (struct pl_peak_detect_params){0};
+    obj->peak.active = NULL;
+    obj->peak.next_seq = 0;
+    obj->peak.avg_pq = 0;
+    obj->peak.max_pq = 0;
+    obj->peak.scene_avg_pq = 0;
+    obj->peak.scene_max_pq = 0;
+    obj->peak.max_y_pq = 0;
 }
 
 void pl_shader_extract_features(pl_shader sh, struct pl_color_space csp)
