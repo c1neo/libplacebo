@@ -286,6 +286,7 @@ struct pl_tex_metal {
 // unified memory), so pl_buf.data points straight at [buf contents].
 struct pl_buf_metal {
     void *buf;          // id<MTLBuffer> (+1 retained)
+    void *texel_tex;    // id<MTLTexture> texture-buffer view (+1 retained)
     uint64_t last_gen;      // latest (possibly pending) GPU touch or sentinel
     uint64_t committed_gen; // last committed GPU touch (for restoring pending)
     struct pl_buf_metal *prev, *next;
@@ -334,6 +335,7 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue);
 
 // Format table setup (formats.m). Takes the mutable in-construction gpu.
 void    mtl_setup_formats(struct pl_gpu_t *gpu);
+size_t  mtl_max_texel_size(void);
 
 // Synchronization helpers (gpu.m). Exposed for swapchain.m compatibility.
 enum mtl_wait_result {

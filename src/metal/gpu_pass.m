@@ -1559,6 +1559,8 @@ static bool mtl_compile_stage(pl_gpu gpu, void *tmp,
         spvc_compiler_options_set_bool(opts,
             SPVC_COMPILER_OPTION_MSL_TEXTURE_1D_AS_2D, SPVC_TRUE);
         spvc_compiler_options_set_bool(opts,
+            SPVC_COMPILER_OPTION_MSL_TEXTURE_BUFFER_NATIVE, SPVC_TRUE);
+        spvc_compiler_options_set_bool(opts,
             SPVC_COMPILER_OPTION_MSL_ENABLE_DECORATION_BINDING, SPVC_TRUE);
         if (stage_type == GLSL_SHADER_VERTEX) {
             spvc_compiler_options_set_bool(opts,
@@ -1632,8 +1634,9 @@ static bool mtl_compile_stage(pl_gpu gpu, void *tmp,
                 break;
             case PL_DESC_BUF_TEXEL_UNIFORM:
             case PL_DESC_BUF_TEXEL_STORAGE:
-                PL_ERR(gpu, "Metal: texel-buffer descriptors are not supported");
-                goto cleanup;
+                rb.msl_texture = (unsigned) desc->binding;
+                rb.msl_sampler = (unsigned) desc->binding;
+                break;
             case PL_DESC_INVALID:
             case PL_DESC_TYPE_COUNT:
                 pl_unreachable();
@@ -2063,9 +2066,16 @@ static bool mtl_bind_desc_raster(pl_gpu gpu, id<MTLRenderCommandEncoder> enc,
         break;
     }
     case PL_DESC_BUF_TEXEL_UNIFORM:
-    case PL_DESC_BUF_TEXEL_STORAGE:
-        PL_ERR(gpu, "Metal: texel-buffer descriptors are not supported");
-        return false;
+    case PL_DESC_BUF_TEXEL_STORAGE: {
+        pl_buf buf = (pl_buf) db->object;
+        struct pl_buf_metal *bp = PL_PRIV(buf);
+        id<MTLTexture> tb = (__bridge id<MTLTexture>) bp->texel_tex;
+        if (!tb)
+            return false;
+        [enc setVertexTexture:tb atIndex:slot];
+        [enc setFragmentTexture:tb atIndex:slot];
+        break;
+    }
     case PL_DESC_INVALID:
     case PL_DESC_TYPE_COUNT:
         pl_unreachable();
@@ -2113,9 +2123,15 @@ static bool mtl_bind_desc_compute(pl_gpu gpu, id<MTLComputeCommandEncoder> enc,
         break;
     }
     case PL_DESC_BUF_TEXEL_UNIFORM:
-    case PL_DESC_BUF_TEXEL_STORAGE:
-        PL_ERR(gpu, "Metal: texel-buffer descriptors are not supported");
-        return false;
+    case PL_DESC_BUF_TEXEL_STORAGE: {
+        pl_buf buf = (pl_buf) db->object;
+        struct pl_buf_metal *bp = PL_PRIV(buf);
+        id<MTLTexture> tb = (__bridge id<MTLTexture>) bp->texel_tex;
+        if (!tb)
+            return false;
+        [enc setTexture:tb atIndex:slot];
+        break;
+    }
     case PL_DESC_INVALID:
     case PL_DESC_TYPE_COUNT:
         pl_unreachable();
@@ -2148,15 +2164,28 @@ static void mtl_stamp_pass_resources(pl_gpu gpu,
             break;
         case PL_DESC_BUF_UNIFORM:
         case PL_DESC_BUF_STORAGE:
-            metal_stamp_buf(p, (pl_buf) db->object);
-            break;
         case PL_DESC_BUF_TEXEL_UNIFORM:
         case PL_DESC_BUF_TEXEL_STORAGE:
+            metal_stamp_buf(p, (pl_buf) db->object);
+            break;
         case PL_DESC_INVALID:
         case PL_DESC_TYPE_COUNT:
             break;
         }
     }
+}
+
+// Metal validates buffer arguments against the padded MSL struct size, which
+// can exceed the tight GLSL push-constant size.
+static size_t mtl_pad_push_constants(const void *data, size_t size,
+                                     uint8_t *buf, size_t buf_size)
+{
+    size_t padded = PL_ALIGN2(size, 16);
+    if (!size || padded > buf_size)
+        return 0;
+    memcpy(buf, data, size);
+    memset(buf + size, 0, padded - size);
+    return padded;
 }
 
 void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
@@ -2236,11 +2265,22 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
             }
 
             if (pass->params.push_constants_size && params->push_constants) {
-                [enc setVertexBytes:params->push_constants
-                             length:pass->params.push_constants_size
+                uint8_t pc[4096 + 16];
+                size_t padded = mtl_pad_push_constants(
+                    params->push_constants,
+                    pass->params.push_constants_size,
+                    pc, sizeof(pc));
+                if (!padded) {
+                    [enc endEncoding];
+                    mtl_timer_op_cancel(gpu, &top);
+                    pass_run_failed(gpu, "push constants too large");
+                    return;
+                }
+                [enc setVertexBytes:pc
+                             length:padded
                             atIndex:pm->push_constant_slot];
-                [enc setFragmentBytes:params->push_constants
-                               length:pass->params.push_constants_size
+                [enc setFragmentBytes:pc
+                               length:padded
                               atIndex:pm->push_constant_slot];
             }
 
@@ -2361,8 +2401,19 @@ void mtl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
         }
 
         if (pass->params.push_constants_size && params->push_constants) {
-            [enc setBytes:params->push_constants
-                   length:pass->params.push_constants_size
+            uint8_t pc[4096 + 16];
+            size_t padded = mtl_pad_push_constants(
+                params->push_constants,
+                pass->params.push_constants_size,
+                pc, sizeof(pc));
+            if (!padded) {
+                [enc endEncoding];
+                mtl_timer_op_cancel(gpu, &top);
+                pass_run_failed(gpu, "push constants too large");
+                return;
+            }
+            [enc setBytes:pc
+                   length:padded
                   atIndex:pm->push_constant_slot];
         }
 

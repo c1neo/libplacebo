@@ -2174,6 +2174,7 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
         size_t max_buf = (size_t) dev.maxBufferLength;
         if (!max_buf)
             max_buf = 256u << 20;
+        size_t max_texel = mtl_max_texel_size();
         size_t max_ubo = PL_MIN(max_buf, (size_t) (64 * 1024));
         gpu->limits = (struct pl_gpu_limits) {
             .thread_safe = false,
@@ -2188,7 +2189,11 @@ pl_gpu pl_gpu_create_metal(pl_log log, void *mtl_device, void *mtl_queue)
             .max_tex_1d_dim = 16384,
             .max_tex_2d_dim = 16384,
             .max_tex_3d_dim = 2048,
-            .blittable_1d_3d = false,
+            // max_buffer_texels is format-independent, so bound it by the
+            // largest texel size to avoid overstating limits for multi-byte
+            // formats beyond maxBufferLength.
+            .max_buffer_texels = max_texel ? max_buf / max_texel : 0,
+            .blittable_1d_3d = true,
             .buf_transfer = true,
             .align_tex_xfer_pitch = 1,
             .align_tex_xfer_offset = 16,

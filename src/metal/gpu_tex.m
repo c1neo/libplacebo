@@ -28,6 +28,7 @@
 #include <time.h>
 
 #include "gpu.h"
+#include "../shaders.h"
 
 static MTLRegion mtl_region(pl_rect3d rc, int dims)
 {
@@ -455,13 +456,26 @@ pl_buf mtl_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
     buf->params.initial_data = NULL;
     struct pl_buf_metal *bp = PL_PRIV(buf);
 
-    size_t size = PL_ALIGN2(PL_MAX(params->size, (size_t) 1), 4);
-    MTLResourceOptions opts = MTLResourceStorageModeShared;
-    if (!params->host_readable && !params->host_mapped)
-        opts |= MTLResourceCPUCacheModeWriteCombined;
+    bool is_texel = params->format && (params->uniform || params->storable);
 
     @autoreleasepool {
         id<MTLDevice> dev = mtl_device(gpu);
+        size_t align = 4;
+        if (is_texel) {
+            align = PL_MAX((size_t) 4, params->format->texel_size);
+            NSUInteger gran = [dev minimumTextureBufferAlignmentForPixelFormat:
+                                   mtl_fmt(params->format)];
+            if (gran)
+                align = pl_lcm(align, (size_t) gran);
+        }
+
+        size_t size = PL_MAX(params->size, (size_t) 1);
+        size = ((size + align - 1) / align) * align;
+
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        if (!params->host_readable && !params->host_mapped)
+            opts |= MTLResourceCPUCacheModeWriteCombined;
+
         id<MTLBuffer> mbuf = [dev newBufferWithLength:size options:opts];
         if (!mbuf) {
             PL_ERR(gpu, "Metal: newBuffer(length %zu) failed", size);
@@ -482,6 +496,34 @@ pl_buf mtl_buf_create(pl_gpu gpu, const struct pl_buf_params *params)
 
         if (params->host_mapped)
             buf->data = mbuf.contents;
+
+        if (is_texel) {
+            MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
+            td.textureType = MTLTextureTypeTextureBuffer;
+            td.pixelFormat = mtl_fmt(params->format);
+            td.width = size / params->format->texel_size;
+            td.height = 1;
+            td.depth = 1;
+            td.mipmapLevelCount = 1;
+            td.sampleCount = 1;
+            td.arrayLength = 1;
+            td.resourceOptions = mbuf.resourceOptions;
+            td.usage = MTLTextureUsageShaderRead |
+                       (params->storable ? MTLTextureUsageShaderWrite : 0);
+            id<MTLTexture> texel =
+                [mbuf newTextureWithDescriptor:td
+                                        offset:0
+                                   bytesPerRow:(NSUInteger) size];
+            [td release];
+            if (!texel) {
+                PL_ERR(gpu, "Metal: failed creating texel buffer view for "
+                       "format '%s'", params->format->name);
+                [(__bridge id<MTLBuffer>) bp->buf release];
+                pl_free((void *) buf);
+                return NULL;
+            }
+            bp->texel_tex = (__bridge void *) texel; // owns +1 from newTexture
+        }
     }
 
     mtl_buf_link(PL_PRIV(gpu), bp);
@@ -494,6 +536,8 @@ void mtl_buf_destroy(pl_gpu gpu, pl_buf buf)
     mtl_buf_unlink(PL_PRIV(gpu), bp);
     // Metal command buffers retain referenced resources until completion, so
     // there is no need to block the CPU waiting for prior GPU use here.
+    if (bp->texel_tex)
+        [(__bridge id<MTLTexture>) bp->texel_tex release];
     if (bp->buf)
         [(__bridge id<MTLBuffer>) bp->buf release];
     pl_free((void *) buf);
@@ -611,6 +655,21 @@ pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
                 PL_ERR(gpu, "Metal: missing MTLTexture handle for import");
                 goto error;
             }
+            int imported_dims = pl_tex_params_dimension(*params);
+            MTLTextureType expected_type = imported_dims == 3
+                                         ? MTLTextureType3D
+                                         : MTLTextureType2D;
+            if (mtex.textureType != expected_type || mtex.arrayLength != 1) {
+                PL_ERR(gpu, "Metal: imported MTLTexture type %lu does not "
+                       "match %dD texture representation",
+                       (unsigned long) mtex.textureType, imported_dims);
+                goto error;
+            }
+            if (imported_dims == 1 && mtex.height != 1) {
+                PL_ERR(gpu, "Metal: imported 1D texture must be a 2D "
+                       "MTLTexture of height 1");
+                goto error;
+            }
             if (mtex.pixelFormat != mtl_fmt(params->format)) {
                 PL_ERR(gpu, "Metal: imported MTLTexture pixel format (%lu) does "
                        "not match pl_fmt '%s' (%lu)",
@@ -654,6 +713,19 @@ pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
                 PL_ERR(gpu, "Metal: imported texture cannot be blitted to");
                 goto error;
             }
+            if (params->blit_dst && imported_dims != 2) {
+                if (!(params->format->caps & PL_FMT_CAP_STORABLE)) {
+                    PL_ERR(gpu, "Metal: cannot emulate 1D/3D blit into "
+                           "imported non-storable format '%s'",
+                           params->format->name);
+                    goto error;
+                }
+                if (!(usage & MTLTextureUsageShaderWrite)) {
+                    PL_ERR(gpu, "Metal: imported 1D/3D texture is not writable "
+                           "by shaders");
+                    goto error;
+                }
+            }
             if (params->host_writable || params->host_readable) {
                 if (mtex.storageMode != MTLStorageModeShared) {
                     PL_ERR(gpu, "Metal: imported texture is not CPU accessible");
@@ -663,8 +735,14 @@ pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
 
             if (params->blit_src)
                 tex->params.sampleable = true;
-            if (params->blit_dst)
+            if (params->blit_dst) {
                 tex->params.renderable = true;
+                if ((params->format->caps & PL_FMT_CAP_STORABLE) &&
+                    (usage & MTLTextureUsageShaderWrite))
+                {
+                    tex->params.storable = true;
+                }
+            }
 
             [mtex retain];
             tp->tex = (__bridge void *) mtex;
@@ -742,11 +820,18 @@ pl_tex mtl_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
         // Clear, scaled/flipped/converting blits use a render pass or shader.
         tex->params.sampleable |= params->blit_src;
         tex->params.renderable |= params->blit_dst;
+        if (params->blit_dst &&
+            (params->format->caps & PL_FMT_CAP_STORABLE))
+        {
+            // Blit emulation uses a compute shader, which needs imageStore()
+            // access to the destination.
+            tex->params.storable = true;
+        }
 
         MTLTextureUsage usage = 0;
         if (tex->params.sampleable)
             usage |= MTLTextureUsageShaderRead;
-        if (params->storable)
+        if (tex->params.storable)
             usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         if (tex->params.renderable)
             usage |= MTLTextureUsageRenderTarget;
@@ -1083,6 +1168,58 @@ bool mtl_tex_download(pl_gpu gpu, const struct pl_tex_transfer_params *params)
     return ok;
 }
 
+#define MTL_CLEAR_COMPUTE_DEPTH 64
+
+static bool mtl_clear_compute(pl_gpu gpu, pl_tex tex,
+                              const union pl_clear_color color)
+{
+    pl_fmt fmt = tex->params.format;
+    pl_dispatch dp = pl_gpu_dispatch(gpu);
+    if (!dp || !fmt->glsl_format || !gpu->glsl.compute)
+        return false;
+
+    pl_shader sh = pl_dispatch_begin(dp);
+    if (!sh_try_compute(sh, 8, 8, false, 0)) {
+        pl_dispatch_abort(dp, &sh);
+        return false;
+    }
+
+    ident_t img = sh_desc(sh, (struct pl_shader_desc) {
+        .binding.object = tex,
+        .desc = {
+            .name = "img",
+            .type = PL_DESC_STORAGE_IMG,
+            .access = PL_DESC_ACCESS_WRITEONLY,
+        },
+    });
+
+    GLSL("ivec3 pos = ivec3(gl_GlobalInvocationID);               \n"
+         "if (pos.x >= %d || pos.y >= %d || pos.z >= %d) return;  \n",
+         tex->params.w, tex->params.h, tex->params.d);
+    if (fmt->type == PL_FMT_UINT) {
+        GLSL("imageStore("$", pos, uvec4(uint(%u), uint(%u), "
+             "uint(%u), uint(%u)));\n", img,
+             (unsigned) color.u[0], (unsigned) color.u[1],
+             (unsigned) color.u[2], (unsigned) color.u[3]);
+    } else if (fmt->type == PL_FMT_SINT) {
+        GLSL("imageStore("$", pos, ivec4(%d, %d, %d, %d));\n", img,
+             color.i[0], color.i[1], color.i[2], color.i[3]);
+    } else {
+        GLSL("imageStore("$", pos, vec4(%f, %f, %f, %f));\n", img,
+             (double) color.f[0], (double) color.f[1],
+             (double) color.f[2], (double) color.f[3]);
+    }
+
+    return pl_dispatch_compute(dp, pl_dispatch_compute_params(
+        .shader = &sh,
+        .dispatch_size = {
+            PL_DIV_UP(tex->params.w, 8),
+            PL_DIV_UP(tex->params.h, 8),
+            tex->params.d,
+        },
+    ));
+}
+
 void mtl_tex_clear_ex(pl_gpu gpu, pl_tex tex, const union pl_clear_color color)
 {
     mtl_drain_callbacks(gpu);
@@ -1099,38 +1236,127 @@ void mtl_tex_clear_ex(pl_gpu gpu, pl_tex tex, const union pl_clear_color color)
             return;
         }
 
-        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[0];
-        ca.texture = mtex;
-        ca.loadAction = MTLLoadActionClear;
-        ca.storeAction = MTLStoreActionStore;
+        if (tex->params.d > MTL_CLEAR_COMPUTE_DEPTH && tex->params.storable &&
+            mtl_clear_compute(gpu, tex, color))
+        {
+            // Compute dispatch already stamps the texture and pending work.
+            return;
+        }
 
         enum pl_fmt_type type = tex->params.format->type;
+        MTLClearColor clear_color;
         if (type == PL_FMT_UINT) {
-            ca.clearColor = MTLClearColorMake(color.u[0], color.u[1],
-                                              color.u[2], color.u[3]);
+            clear_color = MTLClearColorMake(color.u[0], color.u[1],
+                                            color.u[2], color.u[3]);
         } else if (type == PL_FMT_SINT) {
-            ca.clearColor = MTLClearColorMake((double) color.i[0],
-                                              (double) color.i[1],
-                                              (double) color.i[2],
-                                              (double) color.i[3]);
+            clear_color = MTLClearColorMake((double) color.i[0],
+                                            (double) color.i[1],
+                                            (double) color.i[2],
+                                            (double) color.i[3]);
         } else {
-            ca.clearColor = MTLClearColorMake(color.f[0], color.f[1],
-                                              color.f[2], color.f[3]);
+            clear_color = MTLClearColorMake(color.f[0], color.f[1],
+                                            color.f[2], color.f[3]);
         }
 
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>) p->pending_cb;
-        id<MTLRenderCommandEncoder> enc =
-            [cb renderCommandEncoderWithDescriptor:rpd];
-        if (!enc) {
-            PL_ERR(gpu, "Metal: failed creating render encoder for clear");
-            mtl_mark_failed(p);
-            return;
+        NSUInteger depth = tex->params.d ? (NSUInteger) tex->params.d : 1;
+        bool encoded = false;
+        for (NSUInteger z = 0; z < depth; z++) {
+            MTLRenderPassDescriptor *rpd =
+                [MTLRenderPassDescriptor renderPassDescriptor];
+            MTLRenderPassColorAttachmentDescriptor *ca = rpd.colorAttachments[0];
+            ca.texture = mtex;
+            ca.depthPlane = z;
+            ca.loadAction = MTLLoadActionClear;
+            ca.storeAction = MTLStoreActionStore;
+            ca.clearColor = clear_color;
+
+            id<MTLRenderCommandEncoder> enc =
+                [cb renderCommandEncoderWithDescriptor:rpd];
+            if (!enc) {
+                if (encoded) {
+                    p->pending_work = true;
+                    metal_stamp_tex(p, tex);
+                }
+                PL_ERR(gpu, "Metal: failed creating render encoder for clear");
+                mtl_mark_failed(p);
+                return;
+            }
+            [enc endEncoding];
+            encoded = true;
         }
-        [enc endEncoding];
-        p->pending_work = true;
-        metal_stamp_tex(p, tex);
+        if (encoded) {
+            p->pending_work = true;
+            metal_stamp_tex(p, tex);
+        }
     }
+}
+
+static pl_fmt mtl_ordered_storage_fmt(pl_gpu gpu, pl_fmt fmt)
+{
+    int depth[4] = { 0 };
+    for (int c = 0; c < fmt->num_components; c++)
+        depth[fmt->sample_order[c]] = fmt->component_depth[c];
+
+    for (int i = 0; i < gpu->num_formats; i++) {
+        pl_fmt cand = gpu->formats[i];
+        if ((cand->caps & (PL_FMT_CAP_STORABLE | PL_FMT_CAP_SAMPLEABLE |
+                           PL_FMT_CAP_BLITTABLE)) !=
+            (PL_FMT_CAP_STORABLE | PL_FMT_CAP_SAMPLEABLE |
+             PL_FMT_CAP_BLITTABLE))
+            continue;
+        if (!cand->glsl_format || !pl_fmt_is_ordered(cand))
+            continue;
+        if (cand->type != fmt->type ||
+            cand->num_components != fmt->num_components ||
+            cand->internal_size != fmt->internal_size)
+            continue;
+        bool match = true;
+        for (int c = 0; c < fmt->num_components; c++) {
+            if (cand->component_depth[c] != depth[c])
+                match = false;
+        }
+        if (match)
+            return cand;
+    }
+    return NULL;
+}
+
+// Blit 1D/3D sources into a non-storable 2D destination by rendering through
+// an ordered, storage-capable temporary texture.
+static bool mtl_blit_via_temp(pl_gpu gpu, const struct pl_tex_blit_params *params)
+{
+    pl_fmt tmp_fmt = mtl_ordered_storage_fmt(gpu, params->dst->params.format);
+    if (!tmp_fmt)
+        return false;
+
+    pl_tex tmp = pl_tex_create(gpu, pl_tex_params(
+        .w = params->dst->params.w,
+        .h = params->dst->params.h,
+        .format = tmp_fmt,
+        .sampleable = true,
+        .storable = true,
+    ));
+    if (!tmp)
+        return false;
+
+    struct pl_tex_blit_params to_tmp = *params;
+    to_tmp.dst = tmp;
+    bool ok = pl_tex_blit_compute(gpu, &to_tmp);
+    if (ok) {
+        pl_rect3d dst_rc = params->dst_rc;
+        pl_rect3d_normalize(&dst_rc);
+        pl_tex_blit_raster(gpu, pl_tex_blit_params(
+            .src = tmp,
+            .dst = params->dst,
+            .src_rc = dst_rc,
+            .dst_rc = dst_rc,
+            .sample_mode = PL_TEX_SAMPLE_NEAREST,
+        ));
+    }
+
+    pl_tex_destroy(gpu, &tmp);
+    return ok;
 }
 
 void mtl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
@@ -1157,8 +1383,18 @@ void mtl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
                             pl_rect_h(src_rc) != pl_rect_h(dst_rc) ||
                             pl_rect_d(src_rc) != pl_rect_d(dst_rc);
         if (needs_shader) {
-            if (!pl_tex_blit_compute(gpu, params))
-                pl_tex_blit_raster(gpu, params);
+            if (!pl_tex_blit_compute(gpu, params)) {
+                int src_dims = pl_tex_params_dimension(src->params);
+                int dst_dims = pl_tex_params_dimension(dst->params);
+                if (src_dims == 2 && dst_dims == 2) {
+                    pl_tex_blit_raster(gpu, params);
+                } else if (dst_dims == 2 && mtl_blit_via_temp(gpu, params)) {
+                    // Rendered through temporary storage texture above.
+                } else {
+                    PL_ERR(gpu, "Metal: failed to emulate non-2D texture blit");
+                    return;
+                }
+            }
             p->pending_work = true;
             return;
         }

@@ -149,6 +149,86 @@ static bool mtl_fmt_is_readwrite(MTLPixelFormat fmt, MTLReadWriteTextureTier tie
     }
 }
 
+// Some pixel formats have limited texture-buffer support on Metal.
+static bool mtl_fmt_texel_buffer_supported(MTLPixelFormat fmt,
+                                           MTLTextureUsage usage)
+{
+    if (fmt == MTLPixelFormatBGR10A2Unorm)
+        return false;
+    if (fmt == MTLPixelFormatBGRA8Unorm &&
+        (usage & MTLTextureUsageShaderWrite))
+    {
+        return false;
+    }
+    return true;
+}
+
+// Probe whether the device can back a texture-buffer view of this format with
+// the given usage, so format caps only advertise validated combinations.
+static bool mtl_probe_texel_buffer(id<MTLDevice> dev, MTLPixelFormat pixel_format,
+                                   size_t texel_size, MTLTextureUsage usage)
+{
+    if (!dev || pixel_format == MTLPixelFormatInvalid || !texel_size)
+        return false;
+    if (!mtl_fmt_texel_buffer_supported(pixel_format, usage))
+        return false;
+
+    NSUInteger gran = [dev minimumTextureBufferAlignmentForPixelFormat:pixel_format];
+    size_t align = PL_MAX((size_t) 4, texel_size);
+    if (gran)
+        align = pl_lcm(align, (size_t) gran);
+
+    size_t bytes = (size_t) 64 * texel_size;
+    bytes = ((bytes + align - 1) / align) * align;
+    NSUInteger row_bytes = (NSUInteger) bytes;
+    NSUInteger width = (NSUInteger) (bytes / texel_size);
+
+    const MTLResourceOptions options[] = {
+        MTLResourceStorageModeShared,
+        MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined,
+    };
+
+    for (size_t o = 0; o < PL_ARRAY_SIZE(options); o++) {
+        id<MTLBuffer> buf = [dev newBufferWithLength:row_bytes
+                                             options:options[o]];
+        if (!buf)
+            return false;
+
+        MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
+        td.textureType = MTLTextureTypeTextureBuffer;
+        td.pixelFormat = pixel_format;
+        td.width = width;
+        td.height = 1;
+        td.depth = 1;
+        td.mipmapLevelCount = 1;
+        td.sampleCount = 1;
+        td.arrayLength = 1;
+        td.resourceOptions = buf.resourceOptions;
+        td.usage = usage;
+        id<MTLTexture> tex = [buf newTextureWithDescriptor:td
+                                                    offset:0
+                                               bytesPerRow:row_bytes];
+        bool ok = tex != nil;
+        [tex release];
+        [td release];
+        [buf release];
+        if (!ok)
+            return false;
+    }
+
+    return true;
+}
+
+size_t mtl_max_texel_size(void)
+{
+    size_t max = 1;
+    for (size_t i = 0; i < PL_ARRAY_SIZE(mtl_fmts); i++) {
+        if ((size_t) mtl_fmts[i].size > max)
+            max = (size_t) mtl_fmts[i].size;
+    }
+    return max;
+}
+
 static uint64_t fmt_name_hash(const char *name)
 {
     uint64_t h = UINT64_C(1469598103934665603);
@@ -224,6 +304,17 @@ void mtl_setup_formats(struct pl_gpu_t *gpu)
         fmt->glsl_type = pl_var_glsl_type_name(pl_var_from_fmt(fmt, ""));
         pl_assert(fmt->glsl_type);
         fmt->glsl_format = pl_fmt_glsl_format(fmt, fmt->num_components);
+        if (!fmt->glsl_format && !vertex_only) {
+            // Metal samples/writes logical channel order independent of the
+            // memory swizzle, so swizzled formats can use the GLSL format
+            // qualifier of their ordered equivalent.
+            struct pl_fmt_t ordered = *fmt;
+            for (int c = 0; c < fmt->num_components; c++) {
+                ordered.component_depth[fmt->sample_order[c]] = fmt->component_depth[c];
+                ordered.sample_order[c] = c;
+            }
+            fmt->glsl_format = pl_fmt_glsl_format(&ordered, fmt->num_components);
+        }
         if ((fmt->caps & PL_FMT_CAP_STORABLE) && !fmt->glsl_format)
             fmt->caps &= ~PL_FMT_CAP_STORABLE;
         if ((fmt->caps & PL_FMT_CAP_STORABLE) &&
@@ -235,6 +326,20 @@ void mtl_setup_formats(struct pl_gpu_t *gpu)
             fmt->caps &= ~PL_FMT_CAP_LINEAR;
         if (!(fmt->caps & PL_FMT_CAP_STORABLE))
             fmt->caps &= ~PL_FMT_CAP_READWRITE;
+        if (!vertex_only) {
+            if (mtl_probe_texel_buffer(dev, d->mtl, d->size,
+                                       MTLTextureUsageShaderRead))
+            {
+                fmt->caps |= PL_FMT_CAP_TEXEL_UNIFORM;
+            }
+            if ((fmt->caps & PL_FMT_CAP_STORABLE) &&
+                mtl_probe_texel_buffer(dev, d->mtl, d->size,
+                                       MTLTextureUsageShaderRead |
+                                       MTLTextureUsageShaderWrite))
+            {
+                fmt->caps |= PL_FMT_CAP_TEXEL_STORAGE;
+            }
+        }
         if (fmt->caps & PL_FMT_CAP_SAMPLEABLE)
             fmt->gatherable = true;
 
