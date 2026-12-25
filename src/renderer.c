@@ -1041,7 +1041,8 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
             pl_shader_color_map_ex(sh, &overlay_cmp, pl_color_map_args(
                 .src   = ol_color,
                 .dst   = color,
-                .state = &rr->tone_map_state,
+                .state = pass->params->preserve_peak_state
+                             ? NULL : &rr->tone_map_state,
             ));
         } else {
             pl_shader_color_map_ex(sh, &osd_params, pl_color_map_args(ol.color, color));
@@ -1257,6 +1258,9 @@ static void hdr_update_peak(struct pass_state *pass)
 {
     const struct pl_render_params *params = pass->params;
     pl_renderer rr = pass->rr;
+
+    if (params->preserve_peak_state)
+        return;
 
     // Use pass->image than pass->img to deal with cases that input is HDR
     // content but already linearized when scaling.
@@ -2492,7 +2496,8 @@ static void pass_convert_colors(struct pass_state *pass)
             .src           = image->color,
             .dst           = target_csp,
             .prelinearized = prelinearized,
-            .state         = &rr->tone_map_state,
+            .state         = params->preserve_peak_state
+                                 ? NULL : &rr->tone_map_state,
             .feature_map   = feature_map,
         ));
 

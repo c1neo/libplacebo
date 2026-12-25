@@ -1684,6 +1684,142 @@ error:
     pl_tex_destroy(gpu, &fbo);
 }
 
+static void pl_render_peak_preserve_tests(pl_gpu gpu)
+{
+    if (!gpu->glsl.compute || !gpu->limits.max_ssbo_size)
+        return;
+
+    printf("pl_render_peak_preserve_tests:\n");
+
+    enum { W = 16, H = 16 };
+    static float pixels[H][W][4];
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            pixels[y][x][0] = pixels[y][x][1] = pixels[y][x][2] = 0.8f;
+            pixels[y][x][3] = 1.0f;
+        }
+    }
+
+    pl_renderer rr = NULL;
+    pl_tex src_tex = NULL, fbo = NULL;
+    pl_fmt fbo_fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 0,
+        PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
+    if (!fbo_fmt)
+        return;
+
+    fbo = pl_tex_create(gpu, pl_tex_params(
+        .w = W, .h = H, .format = fbo_fmt, .renderable = true,
+    ));
+    REQUIRE(fbo);
+
+    struct pl_plane src_plane = {0};
+    struct pl_plane_data pdata = {
+        .type = PL_FMT_FLOAT,
+        .width = W, .height = H,
+        .component_size = { 32, 32, 32, 32 },
+        .component_map = { 0, 1, 2, 3 },
+        .pixel_stride = 4 * sizeof(float),
+        .pixels = pixels,
+    };
+    if (!pl_upload_plane(gpu, &src_plane, &src_tex, &pdata))
+        goto error;
+
+    rr = pl_renderer_create(gpu->log, gpu);
+    REQUIRE(rr);
+
+    struct pl_frame image = {
+        .num_planes = 1,
+        .planes     = { src_plane },
+        .repr = {
+            .sys    = PL_COLOR_SYSTEM_RGB,
+            .levels = PL_COLOR_LEVELS_FULL,
+        },
+        .color = pl_color_space_hdr10,
+    };
+    struct pl_frame target = {
+        .num_planes = 1,
+        .planes     = {{
+            .texture = fbo,
+            .components = 4,
+            .component_mapping = { 0, 1, 2, 3 },
+        }},
+        .repr = {
+            .sys    = PL_COLOR_SYSTEM_RGB,
+            .levels = PL_COLOR_LEVELS_FULL,
+            .bits.color_depth = fbo_fmt->component_depth[0],
+        },
+        .color = pl_color_space_srgb,
+    };
+    struct pl_peak_detect_params peak = {
+        PL_PEAK_DETECT_DEFAULTS
+        .allow_delayed = false,
+        .smoothing_period = 0.0f,
+        .scene_threshold_low = 0.0f,
+        .scene_threshold_high = 0.0f,
+    };
+    struct pl_render_params params = pl_render_default_params;
+    params.peak_detect_params = &peak;
+
+    REQUIRE(pl_render_image(rr, &image, &target, &params));
+    REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+
+    struct pl_hdr_metadata meta = {0};
+    REQUIRE(pl_renderer_get_hdr_metadata(rr, &meta));
+    REQUIRE(meta.max_pq_y > 0);
+
+    struct pl_frame sdr = image;
+    sdr.color = pl_color_space_srgb;
+    sdr.num_overlays = 1;
+    sdr.overlays = &(struct pl_overlay) {
+        .tex = src_tex,
+        .mode = PL_OVERLAY_NORMAL,
+        .coords = PL_OVERLAY_COORDS_SRC_FRAME,
+        .repr = {
+            .sys    = PL_COLOR_SYSTEM_RGB,
+            .levels = PL_COLOR_LEVELS_FULL,
+        },
+        .color = pl_color_space_srgb,
+        .num_parts = 1,
+        .parts = &(struct pl_overlay_part) {
+            .src = { 0, 0, W, H },
+            .dst = { 0, 0, W, H },
+        },
+    };
+
+    params.preserve_peak_state = true;
+    REQUIRE(pl_render_image(rr, &sdr, &target, &params));
+    REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+
+    struct pl_hdr_metadata preserved = {0};
+    REQUIRE(pl_renderer_get_hdr_metadata(rr, &preserved));
+    REQUIRE(preserved.max_pq_y == meta.max_pq_y);
+    REQUIRE(preserved.avg_pq_y == meta.avg_pq_y);
+    REQUIRE(preserved.scene_avg == meta.scene_avg);
+
+    // Subsequent frames must still update the preserved state.
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++)
+            pixels[y][x][0] = pixels[y][x][1] = pixels[y][x][2] = 0.4f;
+    }
+    REQUIRE(pl_tex_upload(gpu, pl_tex_transfer_params(
+        .tex = src_tex,
+        .ptr = pixels,
+        .row_pitch = W * 4 * sizeof(float),
+    )));
+    params.preserve_peak_state = false;
+    REQUIRE(pl_render_image(rr, &image, &target, &params));
+    REQUIRE(pl_renderer_get_errors(rr).errors == PL_RENDER_ERR_NONE);
+    struct pl_hdr_metadata updated = {0};
+    REQUIRE(pl_renderer_get_hdr_metadata(rr, &updated));
+    REQUIRE(updated.max_pq_y > 0);
+    REQUIRE(updated.max_pq_y < meta.max_pq_y);
+
+error:
+    pl_renderer_destroy(&rr);
+    pl_tex_destroy(gpu, &src_tex);
+    pl_tex_destroy(gpu, &fbo);
+}
+
 // Tests for the bit encoding logic, in both directions:
 //  - encoding MSB-aligned output (e.g. P010) must produce the same value as
 //    the LSB-aligned equivalent (e.g. yuv420p10), with zero padding bits
@@ -3158,6 +3294,7 @@ void gpu_shader_tests(pl_gpu gpu)
     pl_scaler_tests(gpu);
     pl_motion_tests(gpu);
     pl_render_tests(gpu);
+    pl_render_peak_preserve_tests(gpu);
     pl_render_offset_tests(gpu);
     pl_render_bits_tests(gpu);
     pl_render_deband_tests(gpu);
